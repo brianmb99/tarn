@@ -297,75 +297,47 @@
   <main>
     <section id="what">
       <h2>What is Tarn?</h2>
-      <p>Tarn is an app-agnostic platform for storing encrypted, user-owned data permanently on Arweave. It's not an application — it's infrastructure that any app can build on.</p>
-      <ul>
-        <li><strong>Permanent:</strong> Data stored on Arweave is immutable and preserved indefinitely</li>
-        <li><strong>End-to-end encrypted:</strong> Client-side AES-256-GCM encryption — the server never sees plaintext</li>
-        <li><strong>User-owned:</strong> Keys are derived from user credentials via PBKDF2 and held exclusively by the user</li>
-        <li><strong>Zero-knowledge:</strong> Authentication uses ECDSA P-256 challenge-response signing — no secrets are transmitted or stored by the API</li>
-      </ul>
+      <p>Tarn is a platform for encrypted, permanent storage on Arweave. Apps can use it to give users control over their data with client-side encryption.</p>
+      <p>Data is encrypted on the device before it leaves. The server stores ciphertext. Keys derive from a password or passkey and stay on the client. Users authenticate with signature-based challenge-response. The API caches data from Arweave and can rebuild its index when needed.</p>
+      <p>Arweave charges once for storage, so data persists without recurring fees.</p>
     </section>
 
     <section id="how">
       <h2>How it works</h2>
-      
-      <div class="card">
-        <h3>Client-side encryption</h3>
-        <p>All data is encrypted in the browser before transmission. The server receives only opaque encrypted blobs and can never decrypt them.</p>
-      </div>
-
-      <div class="card">
-        <h3>Keys held by the user</h3>
-        <p>Encryption and signing keys are derived from user credentials (email and password, or passkey in future versions) using PBKDF2 with 600,000 iterations. Keys never leave the client.</p>
-      </div>
-
-      <div class="card">
-        <h3>Permanent storage on Arweave</h3>
-        <p>Encrypted data is written to Arweave, a permanent, immutable data storage network. Once written, data persists indefinitely without ongoing fees.</p>
-      </div>
-
-      <div class="card">
-        <h3>Rebuildable API layer</h3>
-        <p>The Tarn API (Cloudflare Workers + D1) provides indexing and caching over Arweave. If the cache is destroyed, it can be fully rebuilt from Arweave — no data loss, no user action required.</p>
-      </div>
+      <p>Apps encrypt data in the browser, send encrypted blobs to the API, and the API writes them to Arweave. Keys are derived from a password (memory-hard KDF) or a passkey (WebAuthn PRF extension). Users sign in with challenge-response signing.</p>
+      <p>The API layer caches data for fast reads and can be reconstructed from Arweave at any time. Users can recover access with a 24-word account key.</p>
+      <p>See the <a href="https://github.com/brianmb99/tarn/blob/dev/docs/TARN_PROTOCOL.md">protocol spec</a> for details on key derivation, authentication, and data tagging.</p>
     </section>
 
     <section id="for">
       <h2>Who it's for</h2>
-      <p>Tarn is for app developers who want their users to truly own their data.</p>
-      <ul>
-        <li>Users control their encryption keys and can access their data directly from Arweave, independent of any API</li>
-        <li>Data outlives the app — even if the app shuts down, user data remains accessible</li>
-        <li>No vendor lock-in — users can build their own tools to read their encrypted data from Arweave</li>
-        <li>Zero-knowledge architecture means the platform operator never has access to user data</li>
-      </ul>
+      <p>App developers who want to give users ownership of their data. Users keep their keys and can read encrypted data directly from Arweave. If the app goes away, the data stays.</p>
     </section>
 
     <section id="built-with-tarn">
       <h2>Built with Tarn</h2>
       <div class="card">
         <h3><a href="https://github.com/brianmb99/bookish">Bookish</a></h3>
-        <p>An encrypted personal book-tracking app. Track your reading history, ratings, and notes — permanently stored and fully owned by you.</p>
-        <p>Bookish is the first application built on Tarn, demonstrating how consumer apps can offer true data ownership without compromising user experience.</p>
+        <p>Personal book tracking with encrypted storage. Reading history, ratings, and notes on Arweave.</p>
       </div>
     </section>
 
     <section id="resources">
       <h2>Resources</h2>
       <ul>
-        <li><a href="https://github.com/brianmb99/tarn">GitHub Repository</a> — API source code, protocol documentation, and tests</li>
-        <li><a href="https://github.com/brianmb99/tarn/blob/main/docs/TARN_PROTOCOL.md">Protocol Specification</a> — Complete technical specification: key hierarchy, authentication flows, encryption, and Arweave tagging scheme</li>
-        <li><a href="https://github.com/brianmb99/tarn/tree/main/api">API Documentation</a> — Cloudflare Worker API source and implementation details</li>
-        <li><a href="https://github.com/brianmb99/tarn/tree/main/client">Client SDK</a> — JavaScript client library (not yet implemented)</li>
+        <li><a href="https://github.com/brianmb99/tarn/tree/dev">GitHub</a> — Source, protocol docs, tests</li>
+        <li><a href="https://github.com/brianmb99/tarn/blob/dev/docs/TARN_PROTOCOL.md">Protocol spec</a> — Key derivation, authentication, encryption, Arweave tags</li>
+        <li><a href="https://github.com/brianmb99/tarn/tree/dev/api">API</a> — Cloudflare Worker implementation</li>
+        <li><a href="https://github.com/brianmb99/tarn/tree/dev/client">Client SDK</a> — TypeScript library with schema-first collections</li>
       </ul>
     </section>
   </main>
 
   <footer>
-      <p>Tarn is infrastructure for permanent, user-owned data.</p>
+      <p>Questions or bugs? <a href="https://github.com/brianmb99/tarn/issues">Open an issue on GitHub</a>.</p>
       <div class="links">
-        <a href="https://github.com/brianmb99/tarn">GitHub</a>
-        <a href="https://github.com/brianmb99/tarn/blob/main/docs/TARN_PROTOCOL.md">Protocol Docs</a>
+        <a href="https://github.com/brianmb99/tarn/tree/dev">GitHub</a>
+        <a href="https://github.com/brianmb99/tarn/blob/dev/docs/TARN_PROTOCOL.md">Protocol Docs</a>
         <a href="https://arweave.org">Arweave</a>
       </div>
     </footer>
