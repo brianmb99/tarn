@@ -16,6 +16,6 @@
     "@simplewebauthn/server": "^13.3.0"
   },
   "devDependencies": {
-    "wrangler": "^3.0.0"
+    "wrangler": "^4.169.1"
   }
 }
