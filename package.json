@@ -22,6 +22,7 @@
     "test:passkeys": "node --import tsx tests/test-passkeys.mjs",
     "test:sessions": "node --import tsx tests/test-sessions.mjs",
     "test:invites":  "node --import tsx tests/test-invites.mjs",
+    "test:agent-grants": "node --import tsx tests/test-agent-grants.mjs",
     "test:deployed": "node --import tsx tests/test-deployed.mjs"
   },
   "devDependencies": {

@@ -1,45 +1,45 @@
-// Integration tests for agent write access (Section 11, slim v1).
-// Run: node tests/test-agent-grants.mjs [apiBaseUrl]
-// Requires: wrangler dev running (cd api && npx wrangler dev --port 8787)
+// Integration tests for agent write access (protocol §11, slim v1).
+// Run: node --import tsx tests/test-agent-grants.mjs [apiBaseUrl]
+//   or: npm run test:agent-grants
+// Requires: wrangler dev with local D1 migrated (cd api && npx wrangler dev --port 8787)
 //
-// Tests the full round trip: create → seal → agent submit → fetchPending → decrypt → ack
-// Plus: auth guards, caps (lifetime, daily, waiting, max keys), duplicates, limits, revocation
+// Exercises the real SDK against the real Worker runtime: createAgentGrant →
+// agent seals and submits with only the agent key → fetchPendingAgentItems →
+// ack, plus auth failures, a cap, revocation, batchDelete and batchCreate
+// idempotency. Each test uses a fresh account and its own client IP, so the
+// per-IP bad-auth limiter (which persists in local KV) never leaks between
+// tests or runs. Cap and limiter edge cases are covered exhaustively by
+// tests/unit/agent-grants.test.js.
 
 import './indexeddb-shim.mjs';
+import { execSync } from 'node:child_process';
 import { TarnClient } from '../client/src/tarn.js';
 import { clearWrappingKey } from '../client/src/session-persistence.js';
-import { sealAgentItem, buildAgentItemAAD } from '../client/src/agent-seal.js';
-import { base64UrlToBytes } from '../client/src/crypto.js';
 import {
-  seedTestApp,
-  DEFAULT_APP_ID,
-  randomEmail,
-  forceAllowRulesForAccount,
-  sleep,
-} from './helpers.mjs';
+  AgentSubmitError,
+  parseAgentKey,
+  sealAgentItem,
+  submitAgentItems,
+} from '../client/src/agent-seal.js';
+import { seedTestApp, randomEmail, forceAllowRulesForAccount } from './helpers.mjs';
 
 const API_BASE = process.argv[2] || 'http://localhost:8787';
-const AGENT_APP_ID = 'agent-grants-test-app';
+const APP_ID = 'agent-grants-test-app';
 
-await seedTestApp(DEFAULT_APP_ID);
-await seedTestApp(AGENT_APP_ID);
+await seedTestApp(APP_ID);
 
 let passed = 0;
 let failed = 0;
 const failures = [];
 
-function log(status, name, detail = '') {
-  const icon = status === 'PASS' ? '✓' : '✗';
-  console.log(`  ${icon} ${name}${detail ? ': ' + detail : ''}`);
-}
-
 async function test(name, fn) {
+  await clearWrappingKey();
   try {
     await fn();
-    log('PASS', name);
+    console.log(`  ✓ ${name}`);
     passed++;
   } catch (err) {
-    log('FAIL', name, err.message);
+    console.log(`  ✗ ${name}: ${err.message}`);
     failed++;
     failures.push({ name, err });
     if (process.env.VERBOSE) console.error('    ', err.stack);
@@ -50,289 +50,202 @@ function assert(condition, message) {
   if (!condition) throw new Error(message || 'Assertion failed');
 }
 
-async function registerWithRules(client, email, password) {
-  const { dataLookupKey } = await client.register(email, password, {
-    recoveryAcknowledged: true,
-  });
-  await forceAllowRulesForAccount(dataLookupKey);
-  return dataLookupKey;
+function assertEq(actual, expected, message) {
+  const a = JSON.stringify(actual);
+  const e = JSON.stringify(expected);
+  if (a !== e) throw new Error(`${message}: expected ${e}, got ${a}`);
 }
 
-async function resetState() {
-  await clearWrappingKey();
+function testIp() {
+  const r = () => Math.floor(Math.random() * 254) + 1;
+  return `10.${r()}.${r()}.${r()}`;
 }
 
-// Helper to parse agent key string: tarnak1_<grant_id>_<secret>_<inbox_pub>
-function parseAgentKey(agentKey) {
-  const parts = agentKey.split('_');
-  assert(parts.length === 4, `agent key must have 4 parts, got ${parts.length}`);
-  assert(parts[0] === 'tarnak1', `agent key must start with tarnak1, got ${parts[0]}`);
-  return {
-    grant_id: parts[1],
-    secret: parts[2],
-    inbox_pub: parts[3],
+function agentFetch(ip) {
+  return (url, init = {}) => {
+    const headers = new Headers(init.headers);
+    headers.set('CF-Connecting-IP', ip);
+    return fetch(url, { ...init, headers });
   };
 }
 
-// Helper to submit items as agent (bearer auth)
-async function agentSubmit(grantId, secret, items) {
-  const res = await fetch(`${API_BASE}/api/v1/agent-inbox/${grantId}/items`, {
+async function newUser() {
+  const client = new TarnClient(API_BASE, APP_ID);
+  const { dataLookupKey } = await client.register(randomEmail(), `pw-${Date.now()}-${Math.random()}`, {
+    recoveryAcknowledged: true,
+  });
+  await forceAllowRulesForAccount(dataLookupKey);
+  return client;
+}
+
+async function rawSubmit(ip, grantId, secret, items) {
+  const res = await agentFetch(ip)(`${API_BASE}/api/v1/agent-inbox/${grantId}/items`, {
     method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${secret}`,
-      'Content-Type': 'application/json',
-    },
+    headers: { 'Content-Type': 'application/json', ...(secret ? { Authorization: `Bearer ${secret}` } : {}) },
     body: JSON.stringify({ items }),
   });
-  return { status: res.status, body: await res.json().catch(() => null) };
+  return { status: res.status, text: await res.text() };
 }
+
+function d1(sql) {
+  execSync(`npx wrangler d1 execute tarn-api --local --command "${sql}"`, {
+    cwd: new URL('../api', import.meta.url).pathname, stdio: 'pipe', timeout: 30000,
+  });
+}
+
+const text = (b) => new TextDecoder().decode(b);
 
 console.log('\n=== Section 11 — agent write access (slim v1) ===');
 
-// ============ 1. Happy path: create → seal → submit → fetch → ack ============
+await test('round trip: create → seal → submit → fetchPending (opened) → ack → empty', async () => {
+  const tarn = await newUser();
+  const grant = await tarn.createAgentGrant({ label: 'integration' });
+  assert(grant.agent_key.startsWith('tarnak1.'), 'agent key prefix');
+  const key = parseAgentKey(grant.agent_key);
+  assertEq(key.grantId, grant.grant_id, 'grant id in key');
+  assertEq(key.app, APP_ID, 'app in key');
 
-await test('1. happy path: createAgentGrant → seal → submit → fetchPending → ack', async () => {
-  await resetState();
-  const tarn = new TarnClient(API_BASE, AGENT_APP_ID);
-  await registerWithRules(tarn, randomEmail(), 'pw-' + Date.now());
+  const ip = testIp();
+  const items = [
+    await sealAgentItem(grant.agent_key, 'book-1', JSON.stringify({ title: 'Dune' })),
+    await sealAgentItem(grant.agent_key, 'book-2', JSON.stringify({ title: 'Emma' })),
+  ];
+  const sub = await submitAgentItems({ apiBase: API_BASE, agentKey: grant.agent_key, items, fetch: agentFetch(ip) });
+  assertEq([sub.accepted, sub.duplicate], [2, 0], 'submit counts');
+  assertEq(sub.remaining, { lifetime: 9998, daily: 2998, waiting: 4998 }, 'remaining');
 
-  // Create grant
+  const page = await tarn.fetchPendingAgentItems();
+  assertEq(page.rejected, [], 'rejected');
+  assertEq(page.items.map((i) => [i.item_id, JSON.parse(text(i.plaintext)).title]),
+    [['book-1', 'Dune'], ['book-2', 'Emma']], 'opened items');
+
+  assertEq(await tarn.ackAgentItems(page.items), 2, 'acked');
+  assertEq((await tarn.fetchPendingAgentItems()).items, [], 'inbox empty after ack');
+
+  const [info] = await tarn.listAgentGrants();
+  assertEq([info.label, info.has_local_key, info.items_used, info.waiting], ['integration', true, 2, 0], 'list');
+});
+
+await test('duplicates are reported and not re-stored', async () => {
+  const tarn = await newUser();
   const grant = await tarn.createAgentGrant();
-  assert(typeof grant.grant_id === 'string', 'grant_id must be string');
-  assert(typeof grant.agent_key === 'string', 'agent_key must be string');
-  assert(grant.agent_key.startsWith('tarnak1_'), 'agent_key must start with tarnak1_');
-  assert(typeof grant.created_at === 'number', 'created_at must be number');
-  assert(grant.expires_at === null, 'default expiry should be null');
-
-  // Parse agent key
-  const { grant_id, secret, inbox_pub } = parseAgentKey(grant.agent_key);
-  assert(grant_id === grant.grant_id, 'grant_id must match');
-
-  // Seal an item
-  const payload = JSON.stringify({ book_id: 'test-book-1', title: 'Test Book' });
-  const payloadBytes = new TextEncoder().encode(payload);
-  const inboxPubBytes = base64UrlToBytes(inbox_pub);
-  const aad = buildAgentItemAAD(AGENT_APP_ID, grant_id, 'item-1');
-  const { enc, ct } = await sealAgentItem(payloadBytes, inboxPubBytes, 'tarn-agent-inbox-v1', aad);
-
-  // Submit as agent
-  const submitRes = await agentSubmit(grant_id, secret, [{
-    item_id: 'item-1',
-    enc,
-    ct,
-  }]);
-  assert(submitRes.status === 200, `submit should succeed, got ${submitRes.status}`);
-  assert(submitRes.body.accepted === 1, `accepted should be 1, got ${submitRes.body.accepted}`);
-  assert(submitRes.body.duplicates === 0, 'duplicates should be 0');
-
-  // Fetch pending
-  const pending = await tarn.fetchPendingItems();
-  assert(pending.length === 1, `should have 1 pending item, got ${pending.length}`);
-  assert(pending[0].grant_id === grant_id, 'grant_id should match');
-  assert(pending[0].item_id === 'item-1', 'item_id should match');
-  assert(pending[0].plaintext.book_id === 'test-book-1', 'decrypted book_id should match');
-
-  // Ack
-  const deleted = await tarn.ackItems([{ grant_id, item_id: 'item-1' }]);
-  assert(deleted === 1, `should delete 1 item, got ${deleted}`);
-
-  // Verify empty
-  const empty = await tarn.fetchPendingItems();
-  assert(empty.length === 0, `should have no pending items after ack, got ${empty.length}`);
+  const ip = testIp();
+  const a = await sealAgentItem(grant.agent_key, 'a', 'A');
+  const b = await sealAgentItem(grant.agent_key, 'b', 'B');
+  const opts = { apiBase: API_BASE, agentKey: grant.agent_key, fetch: agentFetch(ip) };
+  await submitAgentItems({ ...opts, items: [a] });
+  const r = await submitAgentItems({ ...opts, items: [a, b, b] });
+  assertEq([r.accepted, r.duplicate], [1, 2], 'accepted vs duplicate');
+  assertEq((await tarn.fetchPendingAgentItems()).items.map((i) => i.item_id), ['a', 'b'], 'stored once');
 });
 
-// ============ 2. Auth guards ============
-
-await test('2a. agent submit without bearer token returns 401', async () => {
-  const res = await fetch(`${API_BASE}/api/v1/agent-inbox/test-grant/items`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ items: [] }),
-  });
-  assert(res.status === 401, `expected 401, got ${res.status}`);
-});
-
-await test('2b. agent submit with invalid secret returns 401', async () => {
-  const submitRes = await agentSubmit('test-grant', 'invalid-secret', []);
-  assert(submitRes.status === 400 || submitRes.status === 401 || submitRes.status === 403,
-    `expected 400/401/403, got ${submitRes.status}`);
-});
-
-await test('2c. fetchPendingItems without JWT returns 401', async () => {
-  const res = await fetch(`${API_BASE}/api/v1/agent-inbox`, { method: 'GET' });
-  assert(res.status === 401, `expected 401, got ${res.status}`);
-});
-
-// ============ 3. Idempotency ============
-
-await test('3. duplicate item_id is idempotent (not counted twice)', async () => {
-  await resetState();
-  const tarn = new TarnClient(API_BASE, AGENT_APP_ID);
-  await registerWithRules(tarn, randomEmail(), 'pw-' + Date.now());
-
+await test('401 for missing/malformed bearer; uniform 403 for wrong secret, unknown and revoked grants', async () => {
+  const tarn = await newUser();
   const grant = await tarn.createAgentGrant();
-  const { grant_id, secret, inbox_pub } = parseAgentKey(grant.agent_key);
+  const revoked = await tarn.createAgentGrant();
+  await tarn.revokeAgentGrant(revoked.grant_id);
+  const key = parseAgentKey(grant.agent_key);
+  const rkey = parseAgentKey(revoked.agent_key);
+  const ip = testIp();
+  const items = [await sealAgentItem(grant.agent_key, 'x', 'x')];
 
-  const payload = JSON.stringify({ test: 'idempotency' });
-  const payloadBytes = new TextEncoder().encode(payload);
-  const inboxPubBytes = base64UrlToBytes(inbox_pub);
-  const aad = buildAgentItemAAD(AGENT_APP_ID, grant_id, 'dup-item');
-  const { enc, ct } = await sealAgentItem(payloadBytes, inboxPubBytes, 'tarn-agent-inbox-v1', aad);
+  assertEq((await rawSubmit(ip, key.grantId, null, items)).status, 401, 'no bearer');
+  assertEq((await rawSubmit(ip, key.grantId, 'short', items)).status, 401, 'malformed bearer');
 
-  // Submit once
-  const res1 = await agentSubmit(grant_id, secret, [{ item_id: 'dup-item', enc, ct }]);
-  assert(res1.body.accepted === 1, 'first submit should accept');
-
-  // Submit again (same item_id)
-  const res2 = await agentSubmit(grant_id, secret, [{ item_id: 'dup-item', enc, ct }]);
-  assert(res2.body.duplicates === 1, 'second submit should report duplicate');
-  assert(res2.body.accepted === 0, 'second submit should not accept');
-
-  // Verify only one item in inbox
-  const pending = await tarn.fetchPendingItems();
-  assert(pending.length === 1, `should have 1 item, got ${pending.length}`);
-});
-
-// ============ 4. Item limits ============
-
-await test('4a. too many items per batch (>100) returns 400', async () => {
-  await resetState();
-  const tarn = new TarnClient(API_BASE, AGENT_APP_ID);
-  await registerWithRules(tarn, randomEmail(), 'pw-' + Date.now());
-
-  const grant = await tarn.createAgentGrant();
-  const { grant_id, secret } = parseAgentKey(grant.agent_key);
-
-  const items = Array.from({ length: 101 }, (_, i) => ({
-    item_id: `item-${i}`,
-    enc: 'dGVzdA==',
-    ct: 'dGVzdA==',
-  }));
-
-  const submitRes = await agentSubmit(grant_id, secret, items);
-  assert(submitRes.status === 400, `expected 400, got ${submitRes.status}`);
-  assert(submitRes.body?.error?.includes('100'), 'error should mention 100 limit');
-});
-
-await test('4b. empty items array returns 400', async () => {
-  await resetState();
-  const tarn = new TarnClient(API_BASE, AGENT_APP_ID);
-  await registerWithRules(tarn, randomEmail(), 'pw-' + Date.now());
-
-  const grant = await tarn.createAgentGrant();
-  const { grant_id, secret } = parseAgentKey(grant.agent_key);
-
-  const submitRes = await agentSubmit(grant_id, secret, []);
-  assert(submitRes.status === 400, `expected 400, got ${submitRes.status}`);
-});
-
-// ============ 5. Revocation ============
-
-await test('5. revoke deletes waiting items and blocks new submissions', async () => {
-  await resetState();
-  const tarn = new TarnClient(API_BASE, AGENT_APP_ID);
-  await registerWithRules(tarn, randomEmail(), 'pw-' + Date.now());
-
-  const grant = await tarn.createAgentGrant();
-  const { grant_id, secret, inbox_pub } = parseAgentKey(grant.agent_key);
-
-  // Submit an item
-  const payload = JSON.stringify({ test: 'revoke' });
-  const payloadBytes = new TextEncoder().encode(payload);
-  const inboxPubBytes = base64UrlToBytes(inbox_pub);
-  const aad = buildAgentItemAAD(AGENT_APP_ID, grant_id, 'revoke-item');
-  const { enc, ct } = await sealAgentItem(payloadBytes, inboxPubBytes, 'tarn-agent-inbox-v1', aad);
-
-  await agentSubmit(grant_id, secret, [{ item_id: 'revoke-item', enc, ct }]);
-
-  // Verify it's there
-  let pending = await tarn.fetchPendingItems();
-  assert(pending.length === 1, 'should have 1 item before revoke');
-
-  // Revoke
-  await tarn.revokeAgentGrant(grant_id);
-
-  // Verify item was deleted
-  pending = await tarn.fetchPendingItems();
-  assert(pending.length === 0, 'revoke should delete waiting items');
-
-  // Try to submit again (should fail)
-  const submitRes = await agentSubmit(grant_id, secret, [{ item_id: 'after-revoke', enc, ct }]);
-  assert(submitRes.status === 403, `revoked grant should return 403, got ${submitRes.status}`);
-});
-
-// ============ 6. Batch delete (tombstone) ============
-
-await test('6. batchDelete creates tombstone entries', async () => {
-  await resetState();
-  const tarn = new TarnClient(API_BASE, AGENT_APP_ID);
-  await registerWithRules(tarn, randomEmail(), 'pw-' + Date.now());
-
-  // Create some entries first
-  const { txid: txid1 } = await tarn.createEntry('test-type', { data: 'entry1' }, []);
-  const { txid: txid2 } = await tarn.createEntry('test-type', { data: 'entry2' }, []);
-
-  // Batch delete
-  const result = await tarn.batchDelete('test-type', [
-    { txid: txid1 },
-    { txid: txid2 },
-  ]);
-
-  assert(result.length === 2, `should return 2 tombstone txids, got ${result.length}`);
-  assert(result[0].txid, 'result should have txid');
-});
-
-// ============ 7. Max grants per account ============
-
-await test('7. max 10 active grants per account', async () => {
-  await resetState();
-  const tarn = new TarnClient(API_BASE, AGENT_APP_ID);
-  await registerWithRules(tarn, randomEmail(), 'pw-' + Date.now());
-
-  // Create 10 grants (should succeed)
-  for (let i = 0; i < 10; i++) {
-    await tarn.createAgentGrant();
+  const wrong = await rawSubmit(ip, key.grantId, rkey.secret, items);
+  const unknown = await rawSubmit(ip, 'AAAAAAAAAAAAAAAAAAAAAA', key.secret, items);
+  const rev = await rawSubmit(ip, rkey.grantId, rkey.secret, items);
+  for (const [why, r] of [['wrong secret', wrong], ['unknown', unknown], ['revoked', rev]]) {
+    assertEq(r.status, 403, why);
+    assertEq(r.text, '{"error":"forbidden"}', `${why} body`);
   }
+  assertEq((await tarn.fetchPendingAgentItems()).items, [], 'nothing stored');
+});
 
-  // 11th should fail
-  try {
-    await tarn.createAgentGrant();
-    assert(false, 'should have thrown');
-  } catch (err) {
-    assert(err.message.includes('10') || err.message.includes('Maximum'),
-      `error should mention limit: ${err.message}`);
+await test('bad-auth limiter: 60 failures from one IP → 429, even for a valid secret', async () => {
+  const tarn = await newUser();
+  const grant = await tarn.createAgentGrant();
+  const key = parseAgentKey(grant.agent_key);
+  const ip = testIp();
+  const items = [await sealAgentItem(grant.agent_key, 'x', 'x')];
+  const wrongSecret = key.secret.startsWith('A') ? `B${key.secret.slice(1)}` : `A${key.secret.slice(1)}`;
+  for (let i = 0; i < 60; i++) {
+    assertEq((await rawSubmit(ip, key.grantId, wrongSecret, items)).status, 403, `attempt ${i}`);
   }
+  assertEq((await rawSubmit(ip, key.grantId, key.secret, items)).status, 429, 'limited IP');
+  assertEq((await rawSubmit(testIp(), key.grantId, key.secret, items)).status, 200, 'other IP');
 });
 
-// ============ 8. Collection.batchCreate with idempotency key ============
-
-await test('8. Collection.batchCreate accepts idempotency key', async () => {
-  await resetState();
-  const tarn = new TarnClient(API_BASE, AGENT_APP_ID);
-  await registerWithRules(tarn, randomEmail(), 'pw-' + Date.now());
-
-  // This just verifies the signature accepts the option (actual idempotency tested elsewhere)
-  const result = await tarn.batchCreate('test-type', [
-    { data: 'test1' },
-    { data: 'test2' },
-  ], undefined, { idempotencyKey: 'test-key-' + Date.now() });
-
-  assert(result.length === 2, `should return 2 items, got ${result.length}`);
+await test('lifetime cap: 429 with cap and remaining counts', async () => {
+  const tarn = await newUser();
+  const grant = await tarn.createAgentGrant();
+  d1(`UPDATE agent_grants SET items_used = 9999 WHERE grant_id = '${grant.grant_id}'`);
+  const ip = testIp();
+  const opts = { apiBase: API_BASE, agentKey: grant.agent_key, fetch: agentFetch(ip) };
+  const err = await submitAgentItems({
+    ...opts,
+    items: [await sealAgentItem(grant.agent_key, 'c1', '1'), await sealAgentItem(grant.agent_key, 'c2', '2')],
+  }).catch((e) => e);
+  assert(err instanceof AgentSubmitError, 'expected AgentSubmitError');
+  assertEq(err.status, 429, 'status');
+  assertEq([err.body.cap, err.body.accepted, err.body.remaining.lifetime], ['lifetime', 0, 1], 'body');
+  const ok = await submitAgentItems({ ...opts, items: [await sealAgentItem(grant.agent_key, 'c1', '1')] });
+  assertEq(ok.remaining.lifetime, 0, 'last slot used');
 });
 
-// ============ Summary ============
+await test('revoke deletes waiting items, blocks the agent and drops the local key', async () => {
+  const tarn = await newUser();
+  const grant = await tarn.createAgentGrant();
+  const opts = { apiBase: API_BASE, agentKey: grant.agent_key, fetch: agentFetch(testIp()) };
+  await submitAgentItems({ ...opts, items: [await sealAgentItem(grant.agent_key, 'r1', 'x')] });
+  assertEq(await tarn.revokeAgentGrant(grant.grant_id), { revoked: true, deleted_items: 1 }, 'revoke');
+  assertEq((await tarn.fetchPendingAgentItems()).items, [], 'items deleted');
+  const err = await submitAgentItems({ ...opts, items: [await sealAgentItem(grant.agent_key, 'r2', 'y')] })
+    .catch((e) => e);
+  assertEq(err.status, 403, 'agent blocked');
+  const [info] = await tarn.listAgentGrants();
+  assert(info.revoked_at > 0 && info.has_local_key === false, 'listed as revoked without local key');
+});
+
+await test('max 10 active grants per account; revoking frees a slot', async () => {
+  const tarn = await newUser();
+  const grants = [];
+  for (let i = 0; i < 10; i++) grants.push(await tarn.createAgentGrant());
+  let threw = null;
+  try { await tarn.createAgentGrant(); } catch (e) { threw = e; }
+  assert(threw && (threw.name === 'TarnRateLimitError' || /429/.test(threw.message)), `11th: ${threw?.message}`);
+  await tarn.revokeAgentGrant(grants[0].grant_id);
+  await tarn.createAgentGrant();
+  assertEq((await tarn.listAgentGrants()).filter((g) => g.revoked_at == null).length, 10, 'active grants');
+});
+
+await test('batchCreate idempotency key: a retry returns the same txids', async () => {
+  const tarn = await newUser();
+  const idempotencyKey = `agent-it-${crypto.randomUUID()}`;
+  const items = [{ n: 1 }, { n: 2 }];
+  const first = await tarn.batchCreate('agent-it-notes', items, undefined, { idempotencyKey });
+  const retry = await tarn.batchCreate('agent-it-notes', items, undefined, { idempotencyKey });
+  assertEq(retry.map((r) => r.txid), first.map((r) => r.txid), 'same txids');
+});
+
+await test('batchDelete tombstones entries; a Ref owned by another account is refused', async () => {
+  const tarn = await newUser();
+  const created = await tarn.batchCreate('agent-it-notes', [{ n: 1 }, { n: 2 }]);
+  const del = await tarn.batchDelete('agent-it-notes', created.map((c) => ({ txid: c.txid })));
+  assertEq(del.length, 2, 'two tombstones');
+  assertEq((await tarn.getEntries('agent-it-notes')).length, 0, 'entries resolved as deleted');
+
+  const other = await newUser();
+  const [victim] = await other.batchCreate('agent-it-notes', [{ n: 3 }]);
+  let threw = null;
+  try { await tarn.batchDelete('agent-it-notes', [{ txid: victim.txid }]); } catch (e) { threw = e; }
+  assert(threw && /404|not found/i.test(threw.message), `cross-account tombstone: ${threw?.message}`);
+  assertEq((await other.getEntries('agent-it-notes')).length, 1, 'victim entry intact');
+});
 
 console.log(`\n${passed} passed, ${failed} failed`);
-
 if (failures.length > 0) {
   console.log('\nFailures:');
-  for (const f of failures) {
-    console.log(`  - ${f.name}`);
-    if (process.env.VERBOSE) {
-      console.log(`    ${f.err.message}`);
-      console.log(`    ${f.err.stack}`);
-    }
-  }
+  for (const f of failures) console.log(`  - ${f.name}: ${f.err.message}`);
 }
-
 process.exit(failed > 0 ? 1 : 0);
