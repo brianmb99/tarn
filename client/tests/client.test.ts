@@ -286,16 +286,23 @@ class StubUnderlying implements IUnderlyingClient {
   }
   // Records the most recent batchCreate args so tests can assert
   // forwarding fidelity without re-stubbing the method.
-  batchCreateCalls: Array<{ type: string; items: Array<Record<string, unknown>>; extraTagsPerItem: Tag[][] }> = [];
+  batchCreateCalls: Array<{
+    type: string;
+    items: Array<Record<string, unknown>>;
+    extraTagsPerItem: Tag[][];
+    opts: { idempotencyKey?: string } | undefined;
+  }> = [];
   async batchCreate(
     type: string,
     items: Array<Record<string, unknown>>,
     extraTagsPerItem: Tag[][] = [],
+    opts?: { idempotencyKey?: string },
   ) {
     this.batchCreateCalls.push({
       type,
       items: items.slice(),
       extraTagsPerItem: extraTagsPerItem.map((t) => t.slice()),
+      opts,
     });
     const out: Array<{ txid: string; shareKey: string | null }> = [];
     for (let i = 0; i < items.length; i++) {
@@ -328,6 +335,44 @@ class StubUnderlying implements IUnderlyingClient {
   async deleteEntry(targetTxid: string, _type: string, _extraTags: Tag[] = []) {
     this.entries = this.entries.filter((e) => e.txid !== targetTxid);
     return { txid: this.#nextTxid() };
+  }
+  batchDeleteCalls: Array<{
+    type: string;
+    items: Array<{ txid: string; extraTags?: Tag[] }>;
+    opts: { idempotencyKey?: string } | undefined;
+  }> = [];
+  async batchDelete(
+    type: string,
+    items: Array<{ txid: string; extraTags?: Tag[] }>,
+    opts?: { idempotencyKey?: string },
+  ) {
+    this.batchDeleteCalls.push({ type, items: items.slice(), opts });
+    const targets = new Set(items.map((i) => i.txid));
+    this.entries = this.entries.filter((e) => !targets.has(e.txid));
+    return items.map(() => ({ txid: this.#nextTxid() }));
+  }
+
+  // Agent grants (§11) — records calls for namespace wiring assertions.
+  agentGrantCalls: Array<{ method: string; args: unknown[] }> = [];
+  async createAgentGrant(opts?: { label?: string; expiresAt?: number }) {
+    this.agentGrantCalls.push({ method: 'createAgentGrant', args: [opts] });
+    return { grant_id: 'g', agent_key: 'tarnak1.x', label: opts?.label ?? null, created_at: 1, expires_at: null };
+  }
+  async listAgentGrants() {
+    this.agentGrantCalls.push({ method: 'listAgentGrants', args: [] });
+    return [];
+  }
+  async revokeAgentGrant(grantId: string) {
+    this.agentGrantCalls.push({ method: 'revokeAgentGrant', args: [grantId] });
+    return { revoked: true, deleted_items: 0 };
+  }
+  async fetchPendingAgentItems(opts?: { grantId?: string; limit?: number; after?: number }) {
+    this.agentGrantCalls.push({ method: 'fetchPendingAgentItems', args: [opts] });
+    return { items: [], rejected: [], next_cursor: null };
+  }
+  async ackAgentItems(items: Array<{ grant_id: string; item_id: string }>) {
+    this.agentGrantCalls.push({ method: 'ackAgentItems', args: [items] });
+    return items.length;
   }
   async getEntries(type: string): Promise<DecryptedEntry[]> {
     return this.entries.filter((e) => e.tags.some((t) => t.name === 'Type' && t.value === type));
@@ -739,6 +784,37 @@ describe('TarnClient — lifecycle namespaces wire to the underlying client', ()
   beforeEach(async () => {
     stub = new StubUnderlying();
     tarn = await makeClient(stub);
+  });
+
+  it('agentGrants.* forwards to the underlying agent-grant methods', async () => {
+    const created = await tarn.agentGrants.create({ label: 'cli', expiresAt: 2_000_000_000 });
+    assert.equal(created.agent_key, 'tarnak1.x');
+    await tarn.agentGrants.list();
+    await tarn.agentGrants.fetchPending({ grantId: 'g', limit: 5, after: 3 });
+    assert.equal(await tarn.agentGrants.ack([{ grant_id: 'g', item_id: 'i' }]), 1);
+    await tarn.agentGrants.revoke('g');
+    assert.deepEqual(stub.agentGrantCalls, [
+      { method: 'createAgentGrant', args: [{ label: 'cli', expiresAt: 2_000_000_000 }] },
+      { method: 'listAgentGrants', args: [] },
+      { method: 'fetchPendingAgentItems', args: [{ grantId: 'g', limit: 5, after: 3 }] },
+      { method: 'ackAgentItems', args: [[{ grant_id: 'g', item_id: 'i' }]] },
+      { method: 'revokeAgentGrant', args: ['g'] },
+    ]);
+  });
+
+  it('collection batchCreate / batchDelete forward the idempotency key and one batch', async () => {
+    await tarn.books.batchCreate(
+      [
+        { bookId: 'b1', title: 'One', rating: 4, isPrivate: false },
+        { bookId: 'b2', title: 'Two', rating: 5, isPrivate: false },
+      ],
+      { idempotencyKey: 'books-batch-key-0001' },
+    );
+    assert.equal(stub.batchCreateCalls.at(-1)!.opts?.idempotencyKey, 'books-batch-key-0001');
+    const deleted = await tarn.books.batchDelete(['b1', 'b2']);
+    assert.equal(deleted, 2);
+    assert.equal(stub.batchDeleteCalls.length, 1);
+    assert.equal(stub.batchDeleteCalls[0]!.items.length, 2);
   });
 
   it('connections.list normalizes the underlying records', async () => {

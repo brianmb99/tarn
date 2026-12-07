@@ -145,8 +145,13 @@ export class Collection<TRecord extends Record<string, unknown>> {
    * failing indexes and their reasons — nothing is written. This makes the
    * batch atomic from the caller's perspective: all records validate and
    * ship, or none do. Partial-success semantics across a batch don't apply.
+   *
+   * Pass `opts.idempotencyKey` to make the batch retry-safe. The key is
+   * forwarded to the API's `X-Idempotency-Key` header. Retrying with the
+   * same key resumes at the first un-landed entry if the prior attempt
+   * partially succeeded, or returns the cached response if fully completed.
    */
-  async batchCreate(items: TRecord[]): Promise<TRecord[]> {
+  async batchCreate(items: TRecord[], opts?: { idempotencyKey?: string }): Promise<TRecord[]> {
     if (!Array.isArray(items) || items.length === 0) {
       throw new TarnCollectionError(
         `Collection '${this.#name}': batchCreate requires a non-empty array`,
@@ -228,10 +233,14 @@ export class Collection<TRecord extends Record<string, unknown>> {
       );
     }
     const final = validated as TRecord[];
+    const batchOpts = opts?.idempotencyKey !== undefined
+      ? { idempotencyKey: opts.idempotencyKey }
+      : undefined;
     await this.#client.batchCreate(
       this.#name,
       final as Array<Record<string, unknown>>,
       extraTagsPerItem,
+      batchOpts,
     );
     return final;
   }
@@ -330,6 +339,46 @@ export class Collection<TRecord extends Record<string, unknown>> {
     const entry = await this.#client.getEntryByEid(this.#name, eid);
     if (!entry) return;
     await this.#client.deleteEntry(entry.txid, this.#name, this.#protocolTags(eid));
+  }
+
+  /**
+   * Tombstone up to 25 records in one batched write (one write-rate-limit
+   * hit). Like delete(), primaryKeys with no live entry are skipped, so a
+   * repeat call is a no-op for keys already deleted. Returns how many
+   * records were tombstoned.
+   *
+   * No caller idempotency key: the server resumes a keyed batch by array
+   * index, and this method rebuilds the array from live state on every
+   * call, so a retried key could line up with the wrong entries.
+   */
+  async batchDelete(primaryKeys: string[]): Promise<number> {
+    if (!Array.isArray(primaryKeys) || primaryKeys.length === 0) {
+      throw new TarnCollectionError(
+        `Collection '${this.#name}': batchDelete requires a non-empty array`,
+      );
+    }
+    if (primaryKeys.length > 25) {
+      throw new TarnCollectionError(
+        `Collection '${this.#name}': batchDelete max 25 items per batch (got ${primaryKeys.length})`,
+      );
+    }
+
+    const toDelete: Array<{ txid: string; eid: string }> = [];
+    for (const pk of new Set(primaryKeys)) {
+      const eid = await deriveEid(this.#appId, this.#name, pk);
+      const entry = await this.#client.getEntryByEid(this.#name, eid);
+      if (entry) toDelete.push({ txid: entry.txid, eid });
+    }
+    if (toDelete.length === 0) return 0;
+
+    await this.#client.batchDelete(
+      this.#name,
+      toDelete.map((item) => ({
+        txid: item.txid,
+        extraTags: this.#protocolTags(item.eid),
+      })),
+    );
+    return toDelete.length;
   }
 
   /**

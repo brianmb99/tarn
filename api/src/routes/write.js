@@ -89,6 +89,25 @@ async function signAndUpload(body, tags, env, ctx, auth) {
   return { txid };
 }
 
+// ============ WRITE RATE LIMIT ============
+
+// Charge one write-rate-limit hit. Handlers call this only after the
+// idempotency lookup: a retry answered from a stored response, or a batch
+// resuming from a stored progress record, was already charged on its first
+// attempt and does no new work beyond that attempt's single hit.
+async function chargeWrite(env, auth, cors) {
+  const { allowed, remaining } = await checkWriteRateLimit(env, auth.data_lookup_key);
+  if (!allowed) {
+    return {
+      response: jsonResponse(
+        { error: 'Rate limit exceeded', retryAfter: 3600 },
+        429, { ...cors, 'Retry-After': '3600' }
+      ),
+    };
+  }
+  return { remaining };
+}
+
 // ============ POST /api/v1/entries — Create ============
 
 export async function handleCreateEntry(request, env, ctx, cors) {
@@ -96,22 +115,16 @@ export async function handleCreateEntry(request, env, ctx, cors) {
   const auth = await requireAuth(request, env, ctx);
   if (!auth) return errorResponse('Unauthorized', 401, cors);
 
-  // Rate limit
-  const { allowed, remaining } = await checkWriteRateLimit(env, auth.data_lookup_key);
-  if (!allowed) {
-    return jsonResponse(
-      { error: 'Rate limit exceeded', retryAfter: 3600 },
-      429,
-      { ...cors, 'Retry-After': '3600' }
-    );
-  }
-
   // Idempotency: if client sent X-Idempotency-Key and we have a prior response
   // for it, short-circuit before signing anything. Prevents duplicate DataItems
   // on Arweave when a client retries after a 5xx-after-commit.
   const idem = await resolveIdempotency(request, env.DB, auth.data_lookup_key);
   if (idem.error) return errorResponse(idem.error, 400, cors);
   if (idem.cached) return jsonResponse(idem.cached.body, idem.cached.status, cors);
+
+  const charge = await chargeWrite(env, auth, cors);
+  if (charge.response) return charge.response;
+  const { remaining } = charge;
 
   // Read body
   const body = await request.arrayBuffer();
@@ -185,15 +198,6 @@ export async function handleBatchCreate(request, env, ctx, cors) {
   const auth = await requireAuth(request, env, ctx);
   if (!auth) return errorResponse('Unauthorized', 401, cors);
 
-  // Rate limit (batch counts as 1 rate-limit hit)
-  const { allowed, remaining } = await checkWriteRateLimit(env, auth.data_lookup_key);
-  if (!allowed) {
-    return jsonResponse(
-      { error: 'Rate limit exceeded', retryAfter: 3600 },
-      429, { ...cors, 'Retry-After': '3600' }
-    );
-  }
-
   // Idempotency — one key for the whole batch. On full success the server
   // stores the final response (list of txids) and a retry returns it verbatim.
   // On a MID-BATCH failure it stores a partial-progress record instead
@@ -211,6 +215,11 @@ export async function handleBatchCreate(request, env, ctx, cors) {
     } else {
       return jsonResponse(idem.cached.body, idem.cached.status, cors);
     }
+  } else {
+    // A batch counts as 1 rate-limit hit; a resumed batch was charged on
+    // its first attempt.
+    const charge = await chargeWrite(env, auth, cors);
+    if (charge.response) return charge.response;
   }
 
   // Parse JSON body
@@ -249,6 +258,19 @@ export async function handleBatchCreate(request, env, ctx, cors) {
     const app = tagValue(entry.tags, 'App') || '';
     if (!auth.app || app !== auth.app) {
       return errorResponse(`entries[${i}]: App tag does not match authenticated app`, 403, cors);
+    }
+
+    // Tombstones (Op=tombstone, Ref=<txid>) get the same ownership check as
+    // DELETE /entries/:id: the target must exist and belong to this account.
+    if (tagValue(entry.tags, 'Op') === 'tombstone') {
+      const refTag = tagValue(entry.tags, 'Ref');
+      if (!refTag) {
+        return errorResponse(`entries[${i}]: Op=tombstone requires a Ref tag`, 400, cors);
+      }
+      const target = await getEntryByTxid(env.DB, refTag);
+      if (!target || (target.lookup_key && target.lookup_key !== auth.data_lookup_key)) {
+        return errorResponse(`entries[${i}]: tombstone Ref entry not found`, 404, cors);
+      }
     }
 
     // Decode and check size
@@ -373,19 +395,14 @@ export async function handleEditEntry(priorTxid, request, env, ctx, cors) {
   const auth = await requireAuth(request, env, ctx);
   if (!auth) return errorResponse('Unauthorized', 401, cors);
 
-  // Rate limit
-  const { allowed, remaining } = await checkWriteRateLimit(env, auth.data_lookup_key);
-  if (!allowed) {
-    return jsonResponse(
-      { error: 'Rate limit exceeded', retryAfter: 3600 },
-      429, { ...cors, 'Retry-After': '3600' }
-    );
-  }
-
   // Idempotency short-circuit (see handleCreateEntry).
   const idem = await resolveIdempotency(request, env.DB, auth.data_lookup_key);
   if (idem.error) return errorResponse(idem.error, 400, cors);
   if (idem.cached) return jsonResponse(idem.cached.body, idem.cached.status, cors);
+
+  const charge = await chargeWrite(env, auth, cors);
+  if (charge.response) return charge.response;
+  const { remaining } = charge;
 
   // Validate prior entry exists and belongs to this user
   const prior = await getEntryByTxid(env.DB, priorTxid);
@@ -461,19 +478,14 @@ export async function handleDeleteEntry(targetTxid, request, env, ctx, cors) {
   const auth = await requireAuth(request, env, ctx);
   if (!auth) return errorResponse('Unauthorized', 401, cors);
 
-  // Rate limit
-  const { allowed, remaining } = await checkWriteRateLimit(env, auth.data_lookup_key);
-  if (!allowed) {
-    return jsonResponse(
-      { error: 'Rate limit exceeded', retryAfter: 3600 },
-      429, { ...cors, 'Retry-After': '3600' }
-    );
-  }
-
   // Idempotency short-circuit (see handleCreateEntry).
   const idem = await resolveIdempotency(request, env.DB, auth.data_lookup_key);
   if (idem.error) return errorResponse(idem.error, 400, cors);
   if (idem.cached) return jsonResponse(idem.cached.body, idem.cached.status, cors);
+
+  const charge = await chargeWrite(env, auth, cors);
+  if (charge.response) return charge.response;
+  const { remaining } = charge;
 
   // Validate target entry exists and belongs to this user
   const target = await getEntryByTxid(env.DB, targetTxid);

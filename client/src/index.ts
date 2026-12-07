@@ -71,3 +71,38 @@ export type {
 // Serialized-size cap on `CreateInviteOpts.recipient_metadata` — exported so
 // apps can pre-validate before calling `tarn.connections.createInvite()`.
 export { MAX_RECIPIENT_METADATA_BYTES } from './sharing.js';
+
+// Agent write access (§11). Agent CLIs should import these from the
+// standalone `tarn-client/agent-seal` entry point instead, which doesn't load
+// the rest of the SDK.
+export {
+  AGENT_KEY_PREFIX,
+  AGENT_INBOX_HPKE_INFO,
+  MAX_AGENT_CIPHERTEXT_BYTES,
+  MAX_AGENT_PLAINTEXT_BYTES,
+  MAX_AGENT_ITEMS_PER_REQUEST,
+  AgentKeyError,
+  AgentSubmitError,
+  parseAgentKey,
+  encodeAgentKey,
+  buildAgentItemAAD,
+  generateInboxKeyPair,
+  sealAgentItem,
+  openAgentItem,
+  submitAgentItems,
+  getAgentKeyStatus,
+} from './agent-seal.js';
+export type {
+  AgentKey,
+  SealedAgentItem,
+  AgentSubmitResult,
+  AgentRemaining,
+} from './agent-seal.js';
+export type {
+  CreatedAgentGrant,
+  AgentGrantInfo,
+  OpenedAgentItem,
+  RejectedAgentItem,
+  AgentItemPage,
+  AgentItemRef,
+} from './client/namespaces/agent-grants.js';

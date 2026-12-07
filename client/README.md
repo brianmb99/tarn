@@ -720,6 +720,40 @@ Apps **should** attach a device label at login time — `tarn.login(username, pa
 
 ---
 
+## Agent write access
+
+Give an external agent (a CLI, an MCP server, a script) a revocable, write-only key that drops end-to-end encrypted items into this account's inbox. The agent can't read anything. Items are sealed to a per-grant inbox key that only lives in the account's encrypted data. Protocol: [§11](../docs/TARN_PROTOCOL.md#agent-write-access-section-11-slim-v1).
+
+```js
+// In the app: create a grant and show the agent key once.
+const { grant_id, agent_key } = await tarn.agentGrants.create({ label: 'Reading-list CLI' });
+
+// Later: open waiting items, process them, then ack (acked items are deleted).
+const { items, rejected, next_cursor } = await tarn.agentGrants.fetchPending();
+for (const item of items) await importBook(JSON.parse(new TextDecoder().decode(item.plaintext)));
+await tarn.agentGrants.ack([...items, ...rejected]);
+
+await tarn.agentGrants.list();            // status, usage, label, has_local_key
+await tarn.agentGrants.revoke(grant_id);  // stops the agent, deletes its waiting items
+```
+
+On the agent side, import only the seal module. Its sole dependency is `@hpke/core`:
+
+```js
+import { sealAgentItem, submitAgentItems, getAgentKeyStatus } from 'tarn-client/agent-seal';
+
+const apiBase = 'https://api.tarn.dev';
+const items = [await sealAgentItem(agentKey, 'book-42', JSON.stringify({ title: 'Dune' }))];
+const { accepted, duplicate, remaining } = await submitAgentItems({ apiBase, agentKey, items });
+
+// Status check: writes nothing, consumes no caps, 403 if the key is revoked.
+const { lifetime, daily, waiting, account_waiting } = await getAgentKeyStatus({ apiBase, agentKey });
+```
+
+`item_id` is the idempotency key: resubmitting an id that is still waiting is reported as `duplicate` and needs no free capacity, so resending a request whose response was lost is safe. Each item's ciphertext is at most 8 KiB (8,176 bytes of plaintext), with up to 100 items per request. Per grant: 3,000 items per UTC day, 10,000 per lifetime, 1,000 waiting. Per account: 2,000 waiting items across all grants and 10 active grants. `submitAgentItems` throws `AgentSubmitError` with `status` and `body`: 403 for a revoked or invalid key, 429 with `cap` and `remaining` at a cap.
+
+---
+
 ## Advanced (escape hatches)
 
 Power-user surface for prototyping, debugging, and use cases the typed namespaces don't cover. Most apps never need this.
@@ -756,7 +790,9 @@ For records that DO belong to a declared collection, prefer the typed path: **`t
 
 The advanced wrappers (`create` / `batchCreate` / `update`) enforce the same invariants when `type` matches a declared collection — schema validation runs, Eid + SchemaV are auto-stamped from each item's primaryKey, and a mixed-validity batch throws with input-indexed reasons before anything reaches the wire. Caller-supplied `Eid` / `SchemaV` tags are respected if present (no double-stamp), but a caller-supplied `Eid` that disagrees with the SDK-derived value throws `TarnSchemaError` — that's almost always a caller bug that would orphan the record from the typed read path. This closes the silent-orphan gap for defined collections regardless of which write surface the caller uses; the typed path is still recommended for ergonomics (full TS inference on the record shape).
 
-**Throws on `items.length === 0` or `items.length > 25`.** Idempotent — a retry on the same input produces the same list of txids (one idempotency key per batch). Larger imports: chunk client-side and pace at ~1 batch per 36s to stay under the 100 writes/hour/account limit.
+**Throws on `items.length === 0` or `items.length > 25`.** Each batch is sent with one idempotency key. To make a retry safe across calls (e.g. after a timeout), pass your own: `batchCreate(type, items, [], undefined, { idempotencyKey })` here, or `tarn.<collection>.batchCreate(records, { idempotencyKey })` on the typed path. A retry with the same key and the same items returns the same txids, or resumes a partially-landed batch, instead of writing duplicates. Larger imports: chunk client-side and pace at ~1 batch per 36s to stay under the 100 writes/hour/account limit.
+
+`tarn.<collection>.batchDelete(primaryKeys)` and `tarn.advanced.entries.batchDelete(type, [{ txid }], { idempotencyKey })` tombstone up to 25 entries for one rate-limit hit.
 
 If you find yourself reaching for `advanced.*` for something the typed surface should cover, that's a signal to file an issue.
 

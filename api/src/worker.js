@@ -42,6 +42,14 @@ import {
   handleRevokeInvite,
   handleGetAppInviteTemplate,
 } from './routes/invites.js';
+import {
+  handleCreateAgentGrant,
+  handleListAgentGrants,
+  handleRevokeAgentGrant,
+  handleFetchAgentInbox,
+  handleAckAgentInbox,
+} from './routes/agent-grants.js';
+import { handleAgentInboxSubmit } from './routes/agent-inbox.js';
 import { setSkipTurboFromEnv } from './turbo.js';
 import { handleGetHealthReport } from './routes/admin.js';
 import { runScheduledChecks } from './observability/scheduled.js';
@@ -317,6 +325,29 @@ export default {
       // locked to ADMIN_APP_ID). Written by the scheduled() cron handler.
       if (path === '/api/v1/admin/health-report' && method === 'GET') {
         return await handleGetHealthReport(request, env, ctx, cors);
+      }
+
+      // Agent write access (§11). User endpoints take a JWT; the submit
+      // endpoint takes the agent's bearer secret.
+      if (path === '/api/v1/agent-grants' && method === 'POST') {
+        return await handleCreateAgentGrant(request, env, ctx, cors);
+      }
+      if (path === '/api/v1/agent-grants' && method === 'GET') {
+        return await handleListAgentGrants(request, env, ctx, cors);
+      }
+      const agentGrantMatch = path.match(/^\/api\/v1\/agent-grants\/([^/]+)$/);
+      if (agentGrantMatch && method === 'DELETE') {
+        return await handleRevokeAgentGrant(request, env, ctx, agentGrantMatch[1], cors);
+      }
+      if (path === '/api/v1/agent-inbox' && method === 'GET') {
+        return await handleFetchAgentInbox(request, env, ctx, cors);
+      }
+      if (path === '/api/v1/agent-inbox/ack' && method === 'POST') {
+        return await handleAckAgentInbox(request, env, ctx, cors);
+      }
+      const agentSubmitMatch = path.match(/^\/api\/v1\/agent-inbox\/([^/]+)\/items$/);
+      if (agentSubmitMatch && method === 'POST') {
+        return await handleAgentInboxSubmit(request, env, ctx, agentSubmitMatch[1], cors);
       }
 
       return errorResponse('Not found', 404, cors);

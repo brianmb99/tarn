@@ -65,6 +65,7 @@ export interface ITarnClient {
     type: string,
     items: Array<Record<string, unknown>>,
     extraTagsPerItem?: Tag[][],
+    opts?: { idempotencyKey?: string },
   ): Promise<Array<{ txid: string; shareKey: string | null }>>;
 
   updateEntry(
@@ -79,6 +80,17 @@ export interface ITarnClient {
     type: string,
     extraTags?: Tag[],
   ): Promise<{ txid: string }>;
+
+  /**
+   * Bulk-delete up to 25 entries in a single batched write. Each item must
+   * specify the txid to tombstone and optional extra tags. Counts as 1
+   * rate-limit hit. Uses Op=tombstone in the batch endpoint.
+   */
+  batchDelete(
+    type: string,
+    items: Array<{ txid: string; extraTags?: Tag[] }>,
+    opts?: { idempotencyKey?: string },
+  ): Promise<Array<{ txid: string }>>;
 
   getEntries(type: string): Promise<DecryptedEntry[]>;
 

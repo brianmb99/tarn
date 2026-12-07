@@ -912,6 +912,57 @@ export function removeIssuedInvite(record: IssuedInvitesRecord, tokenId: string)
   return { ...record, invites: record.invites.filter((i: IssuedInviteEntry) => i.token_id !== tokenId) };
 }
 
+// ============ AGENT-GRANTS RECORD (Section 11, slim v1) ============
+
+export const AGENT_GRANTS_CONTENT_ID = 'tarn-agent-grants-v1';
+
+export type AgentGrantEntry = {
+  grant_id: string;
+  label: string | null;
+  inbox_priv: string; // base64url X25519 private key (32 bytes)
+  inbox_pub: string;  // base64url X25519 public key (32 bytes)
+  created_at: number;
+  expires_at: number | null;
+  [key: string]: unknown;
+};
+
+export type AgentGrantsRecord = {
+  app_id: string;
+  version: 1;
+  grants: AgentGrantEntry[];
+};
+
+export function emptyAgentGrantsRecord(appId: string): AgentGrantsRecord {
+  return { app_id: appId, version: 1, grants: [] };
+}
+
+export function addAgentGrant(record: AgentGrantsRecord, entry: AgentGrantEntry): AgentGrantsRecord {
+  if (!record || !Array.isArray(record.grants)) {
+    throw new Error('record must be an agent-grants record');
+  }
+  if (!entry || typeof entry.grant_id !== 'string') {
+    throw new Error('entry.grant_id is required');
+  }
+  if (record.grants.some((g: AgentGrantEntry) => g.grant_id === entry.grant_id)) {
+    return record; // Already present
+  }
+  return { ...record, grants: [...record.grants, entry] };
+}
+
+export function removeAgentGrant(record: AgentGrantsRecord, grantId: string): AgentGrantsRecord {
+  if (!record || !Array.isArray(record.grants)) {
+    throw new Error('record must be an agent-grants record');
+  }
+  return { ...record, grants: record.grants.filter((g: AgentGrantEntry) => g.grant_id !== grantId) };
+}
+
+export function findAgentGrant(record: AgentGrantsRecord, grantId: string): AgentGrantEntry | null {
+  if (!record || !Array.isArray(record.grants)) {
+    throw new Error('record must be an agent-grants record');
+  }
+  return record.grants.find((g: AgentGrantEntry) => g.grant_id === grantId) || null;
+}
+
 // App-defined recipient-visible invite metadata (Section 8). Travels inside
 // the AES-256-GCM invite payload — encrypted under the payload_key (URL
 // fragment, never server-visible) and integrity-bound by the GCM tag, so a

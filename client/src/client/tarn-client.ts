@@ -27,6 +27,7 @@ import { AccountNamespace, type IAccountClient } from './namespaces/account.js';
 import { SessionNamespace, type ISessionClient } from './namespaces/session.js';
 import { AccountKeyNamespace, type IAccountKeyClient } from './namespaces/recovery.js';
 import { PasskeysNamespace, type IPasskeysClient } from './namespaces/passkeys.js';
+import { AgentGrantsNamespace, type IAgentGrantsClient } from './namespaces/agent-grants.js';
 import { AdvancedNamespace, type IAdvancedClient } from './namespaces/advanced.js';
 
 // The bundled legacy protocol client. Now that tarn.ts is itself TypeScript
@@ -48,6 +49,7 @@ export type IUnderlyingClient =
   & ISessionClient
   & IAccountKeyClient
   & IPasskeysClient
+  & IAgentGrantsClient
   & IAdvancedClient
   & {
     // Auth lifecycle.
@@ -112,6 +114,7 @@ export class TarnClient<S extends AnySchema> {
   readonly session: SessionNamespace;
   readonly accountKey: AccountKeyNamespace;
   readonly passkeys: PasskeysNamespace;
+  readonly agentGrants: AgentGrantsNamespace;
   readonly advanced: AdvancedNamespace;
 
   // Dynamic collection namespace — populated from the schema in `create()`.
@@ -137,6 +140,7 @@ export class TarnClient<S extends AnySchema> {
     this.session = new SessionNamespace(args.underlying, () => this.#onLogout());
     this.accountKey = new AccountKeyNamespace(args.underlying, args.appId);
     this.passkeys = new PasskeysNamespace(args.underlying);
+    this.agentGrants = new AgentGrantsNamespace(args.underlying);
 
     // Schema info for the advanced surface: it validates payloads and
     // auto-stamps Eid + SchemaV whenever a caller writes to a `type` that
