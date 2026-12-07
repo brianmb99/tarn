@@ -3633,6 +3633,7 @@ export class TarnClient {
    * @returns {Promise<Array<{txid: string, shareKey: string|null}>>}
    */
   async batchCreate(type: string, items: any[], extraTagsPerItem?: Tag[][], opts?: { idempotencyKey?: string }): Promise<any> {
+    if (opts !== undefined) assertKnownOpts('batchCreate', opts, ['idempotencyKey']);
     await this.#requireAuth();
 
     if (!Array.isArray(items) || items.length === 0) {
@@ -3673,9 +3674,9 @@ export class TarnClient {
     }
 
     // Batch idempotency: one key for the whole batch. Server stores the full
-    // list of txids against it; retry returns the same list (#8).
-    // Use caller-provided key if present (slim v1), otherwise generate one.
-    const idempotencyKey = opts?.idempotencyKey ?? generateIdempotencyKey();
+    // list of txids against it; retry returns the same list (#8). Only a
+    // caller-supplied key makes a retry of a *new* call dedupe.
+    const idempotencyKey = opts?.idempotencyKey || generateIdempotencyKey();
     const res = await this.#fetchBatch(entries, idempotencyKey);
 
     if (res.status !== 200) {
@@ -8262,7 +8263,7 @@ export class TarnClient {
       });
     }
 
-    const res = await this.#fetchBatch(entries, opts?.idempotencyKey ?? generateIdempotencyKey());
+    const res = await this.#fetchBatch(entries, opts?.idempotencyKey || generateIdempotencyKey());
     if (res.status !== 200) {
       throw new Error(`batchDelete failed: ${res.json?.error || res.status}`);
     }
