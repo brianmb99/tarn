@@ -251,6 +251,19 @@ export async function handleBatchCreate(request, env, ctx, cors) {
       return errorResponse(`entries[${i}]: App tag does not match authenticated app`, 403, cors);
     }
 
+    // Check if this is a tombstone operation
+    const opTag = tagValue(entry.tags, 'Op');
+    if (opTag === 'tombstone') {
+      // Validate tombstone has Ref tag
+      const refTag = tagValue(entry.tags, 'Ref');
+      if (!refTag) {
+        return errorResponse(`entries[${i}]: tombstone operation requires Ref tag`, 400, cors);
+      }
+      entry._isTombstone = true;
+    } else {
+      entry._isTombstone = false;
+    }
+
     // Decode and check size
     let dataBytes;
     try {

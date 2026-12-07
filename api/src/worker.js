@@ -42,6 +42,13 @@ import {
   handleRevokeInvite,
   handleGetAppInviteTemplate,
 } from './routes/invites.js';
+import {
+  handleCreateAgentGrant,
+  handleRevokeAgentGrant,
+  handleFetchAgentInbox,
+  handleAckAgentInbox,
+} from './routes/agent-grants.js';
+import { handleAgentInboxSubmit } from './routes/agent-inbox.js';
 import { setSkipTurboFromEnv } from './turbo.js';
 import { handleGetHealthReport } from './routes/admin.js';
 import { runScheduledChecks } from './observability/scheduled.js';
@@ -317,6 +324,33 @@ export default {
       // locked to ADMIN_APP_ID). Written by the scheduled() cron handler.
       if (path === '/api/v1/admin/health-report' && method === 'GET') {
         return await handleGetHealthReport(request, env, ctx, cors);
+      }
+
+      // Agent grants (authenticated user)
+      if (path === '/api/v1/agent-grants' && method === 'POST') {
+        return await handleCreateAgentGrant(request, env, ctx, cors);
+      }
+      if (path.startsWith('/api/v1/agent-grants/') && method === 'DELETE') {
+        const grantId = path.slice('/api/v1/agent-grants/'.length);
+        if (grantId && !grantId.includes('/')) {
+          return await handleRevokeAgentGrant(request, env, ctx, grantId, cors);
+        }
+      }
+
+      // Agent inbox management (authenticated user)
+      if (path === '/api/v1/agent-inbox' && method === 'GET') {
+        return await handleFetchAgentInbox(request, env, ctx, cors);
+      }
+      if (path === '/api/v1/agent-inbox/ack' && method === 'POST') {
+        return await handleAckAgentInbox(request, env, ctx, cors);
+      }
+
+      // Agent inbox submission (bearer auth with agent secret)
+      if (path.match(/^\/api\/v1\/agent-inbox\/[^/]+\/items$/) && method === 'POST') {
+        const grantId = path.slice('/api/v1/agent-inbox/'.length, -'/items'.length);
+        if (grantId) {
+          return await handleAgentInboxSubmit(request, env, ctx, grantId, cors);
+        }
       }
 
       return errorResponse('Not found', 404, cors);
