@@ -10,7 +10,11 @@
 // intentionally not imported from the server — the client library is
 // independently distributable and should not depend on server internals.
 
-import { x25519 } from '@noble/curves/ed25519';
+import {
+  generateInboxKeyPair,
+  encodeAgentKey,
+  openAgentItem,
+} from './agent-seal.js';
 import {
   deriveAllKeys,
   deriveRecoveryKey,
@@ -108,8 +112,6 @@ import {
   addAgentGrant,
   removeAgentGrant,
   findAgentGrant,
-  type AgentGrantEntry,
-  type AgentGrantsRecord,
 } from './sharing.js';
 import { assertKnownOpts } from './opts.js';
 import {
@@ -588,9 +590,12 @@ export class TarnClient {
   // device is recognized.
   #issuedInvitesState: PendingState | null = null;
 
-  // Agent grants record (Section 11, slim v1). Encrypted `tarn-agent-grants-v1`
-  // record holding inbox keypairs for each grant. Lazy-loaded and cached.
+  // Agent grants record (Section 11): the encrypted `tarn-agent-grants-v1`
+  // share-state entry holding each grant's inbox private key. Mutations are
+  // serialized through #agentGrantsQueue so two concurrent creates on this
+  // client can't each write a record missing the other's key.
   #agentGrantsState: PendingState | null = null;
+  #agentGrantsQueue: Promise<unknown> = Promise.resolve();
 
   // Recently-written content keys, keyed by Arweave txid. Populated by
   // createEntry / updateEntry / batchCreate so a subsequent share() call
@@ -7304,10 +7309,12 @@ export class TarnClient {
   }
 
   /**
-   * Load the agent-grants record (Section 11, slim v1). Cached across calls.
+   * Load the agent-grants record (Section 11). Cached; mutations and the
+   * missing-grant path pass `fresh` so grants created on another device are
+   * seen.
    */
-  async #loadAgentGrantsRecord(): Promise<any> {
-    if (this.#agentGrantsState) return this.#agentGrantsState;
+  async #loadAgentGrantsRecord(opts: { fresh?: boolean } = {}): Promise<any> {
+    if (this.#agentGrantsState && !opts.fresh) return this.#agentGrantsState;
     const entry = await this.#findShareStateEntry(AGENT_GRANTS_CONTENT_ID);
     const state = entry
       ? { record: entry.data, txid: entry.txid }
@@ -7320,6 +7327,12 @@ export class TarnClient {
     const written = await this.#writeShareStateEntry(AGENT_GRANTS_CONTENT_ID, state, newRecord);
     this.#agentGrantsState = { record: written.record, txid: written.txid };
     return written;
+  }
+
+  async #withAgentGrantsLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.#agentGrantsQueue.then(fn, fn);
+    this.#agentGrantsQueue = run.catch(() => undefined);
+    return await run;
   }
 
   /**
@@ -8001,223 +8014,259 @@ export class TarnClient {
   // ============ AGENT GRANTS (Section 11, slim v1) ============
 
   /**
-   * Create an agent grant. Generates a fresh X25519 inbox keypair, calls
-   * the API to create the server-side grant, stores the keypair in the
-   * encrypted agent-grants record, and returns the agent key string to
-   * hand to the agent.
+   * Create an agent grant. Generates a fresh X25519 inbox keypair, creates
+   * the server-side grant, and stores the inbox private key in the encrypted
+   * `tarn-agent-grants-v1` record. Returns the agent key to hand to the
+   * agent (format: protocol §11.1).
    *
-   * Agent key format: `tarnak1_<grant_id>_<secret>_<inbox_pub>`
-   * All parts are base64url-encoded.
+   * If the private key can't be persisted, the server grant is revoked and
+   * this throws: a key whose items could never be opened is never returned.
+   * Hitting the 10-active-grants cap throws TarnRateLimitError (429).
    */
-  async createAgentGrant(opts?: { expiresAt?: number }): Promise<{ grant_id: string; agent_key: string; created_at: number; expires_at: number | null }> {
+  async createAgentGrant(opts: { label?: string; expiresAt?: number } = {}): Promise<{
+    grant_id: string;
+    agent_key: string;
+    label: string | null;
+    created_at: number;
+    expires_at: number | null;
+  }> {
+    assertKnownOpts('createAgentGrant', opts, ['label', 'expiresAt']);
     await this.#requireAuth();
+    const label = opts?.label ?? null;
+    if (label !== null && (typeof label !== 'string' || label.length > 200)) {
+      throw new Error('createAgentGrant(): label must be a string of at most 200 chars');
+    }
+    if (opts?.expiresAt != null && !Number.isInteger(opts.expiresAt)) {
+      throw new Error('createAgentGrant(): expiresAt must be unix seconds');
+    }
 
-    // Generate X25519 inbox keypair
-    const inboxPriv = x25519.utils.randomPrivateKey();
-    const inboxPub = x25519.getPublicKey(inboxPriv);
-    const inboxPrivB64 = bytesToBase64Url(inboxPriv);
-    const inboxPubB64 = bytesToBase64Url(inboxPub);
-
-    // Call API to create grant
-    const payload: any = {};
-    if (opts?.expiresAt) payload.expires_at = opts.expiresAt;
-
+    const { publicKey, privateKey } = await generateInboxKeyPair();
     const res = await this.#fetch('/api/v1/agent-grants', {
       method: 'POST',
       auth: true,
-      body: JSON.stringify(payload),
-      headers: { 'Content-Type': 'application/json' },
+      body: opts?.expiresAt != null ? { expires_at: opts.expiresAt } : {},
     });
-
     if (res.status !== 201) {
       throw new Error(`createAgentGrant failed: ${res.json?.error || res.status}`);
     }
+    const { grant_id: grantId, secret, created_at: createdAt, expires_at: expiresAt, app } = res.json;
 
-    const { grant_id, secret, created_at, expires_at } = res.json;
-
-    // Store in encrypted record
     try {
-      const state = await this.#loadAgentGrantsRecord();
-      const updated = addAgentGrant(state.record, {
-        grant_id,
-        inbox_priv: inboxPrivB64,
-        inbox_pub: inboxPubB64,
-        created_at,
-        expires_at,
+      if (app !== this.#appId) throw new Error(`server bound the grant to app "${app}"`);
+      await this.#withAgentGrantsLock(async () => {
+        const state = await this.#loadAgentGrantsRecord({ fresh: true });
+        const updated = addAgentGrant(state.record, {
+          grant_id: grantId,
+          label,
+          inbox_priv: bytesToBase64Url(privateKey),
+          inbox_pub: bytesToBase64Url(publicKey),
+          created_at: createdAt,
+          expires_at: expiresAt,
+        });
+        await this.#saveAgentGrantsRecord(state, updated);
       });
-      await this.#saveAgentGrantsRecord(state, updated);
     } catch (err: any) {
-      console.warn(`[TarnClient] createAgentGrant: local record update failed: ${err.message}`);
+      try {
+        await this.#fetch(`/api/v1/agent-grants/${encodeURIComponent(grantId)}`, {
+          method: 'DELETE', auth: true, retry: true,
+        });
+      } catch { /* the grant is unusable either way; surface the original error */ }
+      throw new Error(`createAgentGrant: could not store the inbox key, grant revoked: ${err.message}`);
     }
 
-    // Build agent key string: tarnak1_<grant_id>_<secret>_<inbox_pub>
-    const agentKey = `tarnak1_${grant_id}_${secret}_${inboxPubB64}`;
-
-    return { grant_id, agent_key: agentKey, created_at, expires_at };
+    return {
+      grant_id: grantId,
+      agent_key: encodeAgentKey({ grantId, secret, inboxPublicKey: publicKey, app: this.#appId }),
+      label,
+      created_at: createdAt,
+      expires_at: expiresAt,
+    };
   }
 
   /**
-   * Revoke an agent grant. Calls the API to revoke server-side (which also
-   * deletes waiting inbox items) and removes the grant from the local
-   * encrypted record.
+   * List this account's agent grants for this app: server-side status and
+   * usage merged with the local label. `has_local_key` is false when this
+   * account's agent-grants record has no inbox key for the grant (its items
+   * can't be opened here).
    */
-  async revokeAgentGrant(grantId: string): Promise<void> {
+  async listAgentGrants(): Promise<Array<{
+    grant_id: string;
+    label: string | null;
+    created_at: number;
+    expires_at: number | null;
+    revoked_at: number | null;
+    last_used_at: number | null;
+    items_used: number;
+    items_today: number;
+    waiting: number;
+    has_local_key: boolean;
+  }>> {
+    await this.#requireAuth();
+    const res = await this.#fetch('/api/v1/agent-grants', { auth: true });
+    if (res.status !== 200) {
+      throw new Error(`listAgentGrants failed: ${res.json?.error || res.status}`);
+    }
+    const state = await this.#loadAgentGrantsRecord({ fresh: true });
+    return (res.json?.grants || []).map((g: any) => {
+      const local = findAgentGrant(state.record, g.grant_id);
+      return {
+        ...g,
+        label: typeof local?.label === 'string' ? local.label : null,
+        has_local_key: !!local,
+      };
+    });
+  }
+
+  /**
+   * Revoke an agent grant. The server stops accepting its submissions and
+   * deletes its waiting items in one transaction; then the grant's inbox key
+   * is removed from the local record. Safe to retry: a grant that is already
+   * gone server-side (404) still gets its local entry removed.
+   */
+  async revokeAgentGrant(grantId: string): Promise<{ revoked: boolean; deleted_items: number }> {
     await this.#requireAuth();
     if (typeof grantId !== 'string' || grantId.length === 0) {
       throw new Error('revokeAgentGrant(): grantId is required');
     }
-
-    // Call API to revoke
     const res = await this.#fetch(`/api/v1/agent-grants/${encodeURIComponent(grantId)}`, {
-      method: 'DELETE',
-      auth: true,
+      method: 'DELETE', auth: true, retry: true,
     });
-
     if (res.status !== 200 && res.status !== 404) {
       throw new Error(`revokeAgentGrant failed: ${res.json?.error || res.status}`);
     }
-
-    // Remove from local record
-    try {
-      const state = await this.#loadAgentGrantsRecord();
-      const updated = removeAgentGrant(state.record, grantId);
-      await this.#saveAgentGrantsRecord(state, updated);
-    } catch (err: any) {
-      console.warn(`[TarnClient] revokeAgentGrant: local record update failed: ${err.message}`);
-    }
+    await this.#withAgentGrantsLock(async () => {
+      const state = await this.#loadAgentGrantsRecord({ fresh: true });
+      if (findAgentGrant(state.record, grantId)) {
+        await this.#saveAgentGrantsRecord(state, removeAgentGrant(state.record, grantId));
+      }
+    });
+    return { revoked: res.status === 200, deleted_items: res.json?.deleted_items ?? 0 };
   }
 
   /**
-   * Fetch pending agent inbox items. Optionally filter by grant_id.
-   * Returns sealed items with { grant_id, item_id, enc, ct, received_at }.
+   * Fetch one page of waiting agent items (oldest first) and open each with
+   * its grant's inbox private key, verifying the (app, grant_id, item_id)
+   * AAD binding. Items that fail to open, or whose grant has no local key,
+   * come back in `rejected` rather than being dropped, so the app can ack
+   * (discard) them. Pass `next_cursor` as `after` to read further pages
+   * without acking.
    */
-  async fetchPendingItems(grantId?: string): Promise<Array<{ grant_id: string; item_id: string; plaintext: any; received_at: number }>> {
+  async fetchPendingAgentItems(opts: { grantId?: string; limit?: number; after?: number } = {}): Promise<{
+    items: Array<{ grant_id: string; item_id: string; plaintext: Uint8Array; received_at: number; seq: number }>;
+    rejected: Array<{ grant_id: string; item_id: string; reason: 'no_local_key' | 'open_failed'; seq: number }>;
+    next_cursor: number | null;
+  }> {
+    assertKnownOpts('fetchPendingAgentItems', opts, ['grantId', 'limit', 'after']);
     await this.#requireAuth();
-
-    const url = grantId
-      ? `/api/v1/agent-inbox?grant_id=${encodeURIComponent(grantId)}`
-      : '/api/v1/agent-inbox';
-
-    const res = await this.#fetch(url, { method: 'GET', auth: true });
-
+    const qs = new URLSearchParams();
+    if (opts?.grantId) qs.set('grant_id', opts.grantId);
+    if (opts?.limit != null) qs.set('limit', String(opts.limit));
+    if (opts?.after != null) qs.set('after', String(opts.after));
+    const query = qs.toString();
+    const res = await this.#fetch(`/api/v1/agent-inbox${query ? `?${query}` : ''}`, { auth: true });
     if (res.status !== 200) {
-      throw new Error(`fetchPendingItems failed: ${res.json?.error || res.status}`);
+      throw new Error(`fetchPendingAgentItems failed: ${res.json?.error || res.status}`);
+    }
+    const raw: any[] = Array.isArray(res.json?.items) ? res.json.items : [];
+
+    let state = await this.#loadAgentGrantsRecord();
+    // A grant created on another device isn't in this device's cached record.
+    if (raw.some(it => !findAgentGrant(state.record, it.grant_id))) {
+      state = await this.#loadAgentGrantsRecord({ fresh: true });
     }
 
-    const { items } = res.json;
-    if (!Array.isArray(items)) return [];
-
-    // Load local grants record to get inbox private keys
-    const state = await this.#loadAgentGrantsRecord();
-
-    const decrypted: Array<{ grant_id: string; item_id: string; plaintext: any; received_at: number }> = [];
-
-    for (const item of items) {
-      const grant = findAgentGrant(state.record, item.grant_id);
+    const items = [];
+    const rejected = [];
+    for (const it of raw) {
+      const grant = findAgentGrant(state.record, it.grant_id);
       if (!grant) {
-        console.warn(`[TarnClient] fetchPendingItems: no local grant for ${item.grant_id}`);
+        rejected.push({ grant_id: it.grant_id, item_id: it.item_id, reason: 'no_local_key' as const, seq: it.seq });
         continue;
       }
-
       try {
-        // Import HPKE helpers from agent-seal
-        const { openAgentItem, buildAgentItemAAD } = await import('./agent-seal.js');
-        const inboxPriv = base64UrlToBytes(grant.inbox_priv);
-        const aad = buildAgentItemAAD(this.#appId, item.grant_id, item.item_id);
-        const plaintext = await openAgentItem(item.enc, item.ct, inboxPriv, 'tarn-agent-inbox-v1', aad);
-        const decoded = JSON.parse(new TextDecoder().decode(plaintext));
-
-        decrypted.push({
-          grant_id: item.grant_id,
-          item_id: item.item_id,
-          plaintext: decoded,
-          received_at: item.received_at,
+        const plaintext = await openAgentItem({
+          inboxPrivateKey: base64UrlToBytes(grant.inbox_priv),
+          app: this.#appId,
+          grantId: it.grant_id,
+          itemId: it.item_id,
+          enc: it.enc,
+          ct: it.ct,
         });
-      } catch (err: any) {
-        console.warn(`[TarnClient] fetchPendingItems: failed to decrypt item ${item.item_id}: ${err.message}`);
+        items.push({ grant_id: it.grant_id, item_id: it.item_id, plaintext, received_at: it.received_at, seq: it.seq });
+      } catch {
+        rejected.push({ grant_id: it.grant_id, item_id: it.item_id, reason: 'open_failed' as const, seq: it.seq });
       }
     }
-
-    return decrypted;
+    return { items, rejected, next_cursor: res.json?.next_cursor ?? null };
   }
 
-  /**
-   * Acknowledge (delete) processed inbox items.
-   * Returns the count of items actually deleted.
-   */
-  async ackItems(items: Array<{ grant_id: string; item_id: string }>): Promise<number> {
+  /** Delete processed (or rejected) agent items. Returns how many were deleted. */
+  async ackAgentItems(items: Array<{ grant_id: string; item_id: string }>): Promise<number> {
     await this.#requireAuth();
     if (!Array.isArray(items) || items.length === 0) {
-      throw new Error('ackItems(): items array required');
+      throw new Error('ackAgentItems(): items must be a non-empty array');
     }
-
     const res = await this.#fetch('/api/v1/agent-inbox/ack', {
       method: 'POST',
       auth: true,
-      body: JSON.stringify({ items }),
-      headers: { 'Content-Type': 'application/json' },
+      retry: true,
+      body: { items: items.map(i => ({ grant_id: i.grant_id, item_id: i.item_id })) },
     });
-
     if (res.status !== 200) {
-      throw new Error(`ackItems failed: ${res.json?.error || res.status}`);
+      throw new Error(`ackAgentItems failed: ${res.json?.error || res.status}`);
     }
-
-    return res.json?.deleted || 0;
+    return res.json?.deleted ?? 0;
   }
 
   /**
-   * Bulk-delete up to 25 entries. Each item specifies a txid to tombstone
-   * and optional extra tags. Uses Op=tombstone in the batch endpoint.
+   * Tombstone up to 25 entries in one batched write (one write-rate-limit
+   * hit). Each tombstone has the same body and tags as deleteEntry().
+   * `opts.idempotencyKey` makes the batch retry-safe; one is generated if
+   * omitted.
    */
-  async batchDelete(type: string, items: Array<{ txid: string; extraTags?: Array<{ name: string; value: string }> }>, opts?: { idempotencyKey?: string }): Promise<Array<{ txid: string }>> {
+  async batchDelete(
+    type: string,
+    items: Array<{ txid: string; extraTags?: Tag[] }>,
+    opts: { idempotencyKey?: string } = {},
+  ): Promise<Array<{ txid: string }>> {
+    assertKnownOpts('batchDelete', opts, ['idempotencyKey']);
     await this.#requireAuth();
     if (!Array.isArray(items) || items.length === 0) {
-      throw new Error('batchDelete(): items array required');
+      throw new Error('batchDelete(): items must be a non-empty array');
     }
     if (items.length > 25) {
       throw new Error(`batchDelete(): max 25 items per batch (got ${items.length})`);
     }
 
-    // Build batch entries with Op=tombstone
-    // The API validates ownership; we just build minimal tombstone entries
     const entries = [];
     for (const item of items) {
-      // Build tombstone tags
-      const tags = [
-        { name: 'App', value: this.#appId },
-        { name: 'Type', value: type },
-        { name: 'Lk', value: this.#dataLookupKey },
-        { name: 'Op', value: 'tombstone' },
-        { name: 'Ref', value: item.txid },
-        ...(item.extraTags || []),
-      ];
-
-      // Tombstone payload is minimal (just one byte)
-      const tombstoneData = new Uint8Array(1);
+      if (typeof item?.txid !== 'string' || item.txid.length === 0) {
+        throw new Error('batchDelete(): every item needs a txid');
+      }
+      const { encrypted, tags: cryptoTags } = await this.#encryptForWrite({
+        tombstone: true,
+        ref: item.txid,
+      });
       entries.push({
-        data: bytesToBase64(tombstoneData),
-        tags,
+        data: bytesToBase64(encrypted),
+        tags: [
+          { name: 'App', value: this.#appId },
+          { name: 'Type', value: type },
+          { name: 'Lk', value: this.#dataLookupKey },
+          { name: 'Op', value: 'tombstone' },
+          { name: 'Ref', value: item.txid },
+          ...cryptoTags,
+          { name: 'V', value: '0.4.0' },
+          ...(item.extraTags ?? []),
+        ],
       });
     }
 
-    const payload: any = { entries };
-    const headers: any = { 'Content-Type': 'application/json' };
-    if (opts?.idempotencyKey) {
-      headers['X-Idempotency-Key'] = opts.idempotencyKey;
-    }
-
-    const res = await this.#fetch('/api/v1/entries/batch', {
-      method: 'POST',
-      auth: true,
-      body: JSON.stringify(payload),
-      headers,
-    });
-
+    const res = await this.#fetchBatch(entries, opts?.idempotencyKey ?? generateIdempotencyKey());
     if (res.status !== 200) {
       throw new Error(`batchDelete failed: ${res.json?.error || res.status}`);
     }
-
-    return res.json?.entries?.map((e: any) => ({ txid: e.txid })) || [];
+    return (res.json?.entries || []).map((e: any) => ({ txid: e.txid }));
   }
 
   // ============ ACCESSORS ============

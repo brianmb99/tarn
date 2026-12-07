@@ -342,17 +342,16 @@ export class Collection<TRecord extends Record<string, unknown>> {
   }
 
   /**
-   * Bulk-delete up to 25 records in one request. Each primaryKey is looked
-   * up to find its current txid, then a tombstone entry is created.
-   * Idempotent — primaryKeys with no live entry are skipped. Counts as 1
-   * rate-limit hit regardless of batch size.
+   * Tombstone up to 25 records in one batched write (one write-rate-limit
+   * hit). Like delete(), primaryKeys with no live entry are skipped, so a
+   * repeat call is a no-op for keys already deleted. Returns how many
+   * records were tombstoned.
    *
-   * Pass `opts.idempotencyKey` to make the batch retry-safe (same semantics
-   * as batchCreate).
-   *
-   * Returns the count of records actually tombstoned (excludes already-deleted keys).
+   * No caller idempotency key: the server resumes a keyed batch by array
+   * index, and this method rebuilds the array from live state on every
+   * call, so a retried key could line up with the wrong entries.
    */
-  async batchDelete(primaryKeys: string[], opts?: { idempotencyKey?: string }): Promise<number> {
+  async batchDelete(primaryKeys: string[]): Promise<number> {
     if (!Array.isArray(primaryKeys) || primaryKeys.length === 0) {
       throw new TarnCollectionError(
         `Collection '${this.#name}': batchDelete requires a non-empty array`,
@@ -364,23 +363,13 @@ export class Collection<TRecord extends Record<string, unknown>> {
       );
     }
 
-    // Look up each primary key to find its txid and eid
     const toDelete: Array<{ txid: string; eid: string }> = [];
-    for (const pk of primaryKeys) {
+    for (const pk of new Set(primaryKeys)) {
       const eid = await deriveEid(this.#appId, this.#name, pk);
       const entry = await this.#client.getEntryByEid(this.#name, eid);
-      if (entry) {
-        toDelete.push({ txid: entry.txid, eid });
-      }
+      if (entry) toDelete.push({ txid: entry.txid, eid });
     }
-
-    if (toDelete.length === 0) {
-      return 0; // All keys already deleted or never existed
-    }
-
-    const batchOpts = opts?.idempotencyKey !== undefined
-      ? { idempotencyKey: opts.idempotencyKey }
-      : undefined;
+    if (toDelete.length === 0) return 0;
 
     await this.#client.batchDelete(
       this.#name,
@@ -388,9 +377,7 @@ export class Collection<TRecord extends Record<string, unknown>> {
         txid: item.txid,
         extraTags: this.#protocolTags(item.eid),
       })),
-      batchOpts,
     );
-
     return toDelete.length;
   }
 

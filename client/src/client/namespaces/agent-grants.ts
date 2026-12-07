@@ -1,37 +1,66 @@
 /**
- * `tarn.agentGrants.*` — agent write access management.
+ * `tarn.agentGrants.*` — agent write access (protocol §11).
  *
- * Allows users to create revocable keys that external agents (e.g. CLIs)
- * can use to drop HPKE-sealed items into the user's inbox. The user's app
- * fetches them, decrypts them, and processes them.
+ * A grant gives an external agent (CLI, MCP server) a revocable agent key
+ * that can only drop HPKE-sealed items into this account's agent inbox. The
+ * app fetches and opens them with the grant's inbox private key (held only
+ * in the encrypted `tarn-agent-grants-v1` record), processes them, and acks.
+ *
+ * Agents seal and submit with the standalone `tarn-client/agent-seal` entry
+ * point, which doesn't load the rest of the SDK.
  */
 
-export type AgentGrantRecord = {
+export type CreatedAgentGrant = {
   grant_id: string;
-  secret: string; // Only present on create
-  app: string;
+  /** Hand this to the agent. Shown once; Tarn stores only a hash of its secret. */
+  agent_key: string;
+  label: string | null;
   created_at: number;
   expires_at: number | null;
-  caps: {
-    lifetime_items: number;
-    daily_items: number;
-    waiting_items: number;
-  };
 };
 
-export type AgentInboxItem = {
+export type AgentGrantInfo = {
+  grant_id: string;
+  label: string | null;
+  created_at: number;
+  expires_at: number | null;
+  revoked_at: number | null;
+  last_used_at: number | null;
+  items_used: number;
+  items_today: number;
+  waiting: number;
+  has_local_key: boolean;
+};
+
+export type OpenedAgentItem = {
   grant_id: string;
   item_id: string;
-  enc: string; // Base64 HPKE encapsulated key
-  ct: string;  // Base64 ciphertext
+  plaintext: Uint8Array;
   received_at: number;
+  seq: number;
 };
 
+export type RejectedAgentItem = {
+  grant_id: string;
+  item_id: string;
+  reason: 'no_local_key' | 'open_failed';
+  seq: number;
+};
+
+export type AgentItemPage = {
+  items: OpenedAgentItem[];
+  rejected: RejectedAgentItem[];
+  next_cursor: number | null;
+};
+
+export type AgentItemRef = { grant_id: string; item_id: string };
+
 export interface IAgentGrantsClient {
-  createAgentGrant(opts?: { expires_at?: number }): Promise<AgentGrantRecord>;
-  revokeAgentGrant(grantId: string): Promise<void>;
-  fetchPendingItems(grantId?: string): Promise<AgentInboxItem[]>;
-  ackItems(items: Array<{ grant_id: string; item_id: string }>): Promise<number>;
+  createAgentGrant(opts?: { label?: string; expiresAt?: number }): Promise<CreatedAgentGrant>;
+  listAgentGrants(): Promise<AgentGrantInfo[]>;
+  revokeAgentGrant(grantId: string): Promise<{ revoked: boolean; deleted_items: number }>;
+  fetchPendingAgentItems(opts?: { grantId?: string; limit?: number; after?: number }): Promise<AgentItemPage>;
+  ackAgentItems(items: AgentItemRef[]): Promise<number>;
 }
 
 export class AgentGrantsNamespace {
@@ -41,37 +70,28 @@ export class AgentGrantsNamespace {
     this.#client = client;
   }
 
-  /**
-   * Create a new agent grant. The returned `secret` is shown only once
-   * and must be saved by the caller.
-   */
-  async create(opts?: { expiresAt?: number }): Promise<AgentGrantRecord> {
-    const createOpts = opts?.expiresAt !== undefined
-      ? { expires_at: opts.expiresAt }
-      : undefined;
-    return this.#client.createAgentGrant(createOpts);
+  /** Create a grant and return the agent key to hand to the agent. */
+  async create(opts?: { label?: string; expiresAt?: number }): Promise<CreatedAgentGrant> {
+    return await this.#client.createAgentGrant(opts);
   }
 
-  /**
-   * Revoke an agent grant by ID. This immediately stops new submissions
-   * and deletes any waiting inbox items.
-   */
-  async revoke(grantId: string): Promise<void> {
-    return this.#client.revokeAgentGrant(grantId);
+  /** This account's grants for this app, with usage and local labels. */
+  async list(): Promise<AgentGrantInfo[]> {
+    return await this.#client.listAgentGrants();
   }
 
-  /**
-   * Fetch pending inbox items. Optionally filter by grant_id.
-   */
-  async fetchPending(grantId?: string): Promise<AgentInboxItem[]> {
-    return this.#client.fetchPendingItems(grantId);
+  /** Revoke a grant; its waiting items are deleted and its local key removed. */
+  async revoke(grantId: string): Promise<{ revoked: boolean; deleted_items: number }> {
+    return await this.#client.revokeAgentGrant(grantId);
   }
 
-  /**
-   * Acknowledge (delete) processed inbox items.
-   * Returns the count of items actually deleted.
-   */
-  async ack(items: Array<{ grant_id: string; item_id: string }>): Promise<number> {
-    return this.#client.ackItems(items);
+  /** Fetch and open one page of waiting items (oldest first). */
+  async fetchPending(opts?: { grantId?: string; limit?: number; after?: number }): Promise<AgentItemPage> {
+    return await this.#client.fetchPendingAgentItems(opts);
+  }
+
+  /** Delete processed or rejected items. Returns how many were deleted. */
+  async ack(items: AgentItemRef[]): Promise<number> {
+    return await this.#client.ackAgentItems(items);
   }
 }

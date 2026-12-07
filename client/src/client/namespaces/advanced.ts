@@ -196,12 +196,17 @@ export class AdvancedEntries<C extends IAdvancedClient> {
    *      migration that chains each new entry to a specific predecessor.
    *      Length must equal `items.length`.
    *   3. Auto-stamped Eid + SchemaV for defined-collection types.
+   *
+   * `opts.idempotencyKey` is sent as X-Idempotency-Key. Retrying with the
+   * same key and the same items resumes a partially-landed batch instead of
+   * re-uploading it.
    */
   async batchCreate(
     type: string,
     items: Array<Record<string, unknown>>,
     extraTags: Tag[] = [],
     perItemExtraTags?: Tag[][],
+    opts?: { idempotencyKey?: string },
   ): Promise<Array<{ txid: string; shareKey: string | null }>> {
     if (!Array.isArray(items) || items.length === 0) {
       throw new Error('advanced.entries.batchCreate: items must be a non-empty array');
@@ -250,7 +255,20 @@ export class AdvancedEntries<C extends IAdvancedClient> {
       );
     }
     const finalItems = preparedPayloads as Array<Record<string, unknown>>;
-    return this.#client.batchCreate(type, finalItems, preparedTags);
+    return this.#client.batchCreate(type, finalItems, preparedTags, opts);
+  }
+
+  /**
+   * Tombstone up to 25 entries by txid in one batched write (one
+   * write-rate-limit hit). `opts.idempotencyKey` makes a retry with the same
+   * items resume rather than re-upload.
+   */
+  async batchDelete(
+    type: string,
+    items: Array<{ txid: string; extraTags?: Tag[] }>,
+    opts?: { idempotencyKey?: string },
+  ): Promise<Array<{ txid: string }>> {
+    return this.#client.batchDelete(type, items, opts);
   }
 
   /**

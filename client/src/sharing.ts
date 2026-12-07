@@ -918,12 +918,11 @@ export const AGENT_GRANTS_CONTENT_ID = 'tarn-agent-grants-v1';
 
 export type AgentGrantEntry = {
   grant_id: string;
-  label?: string;
+  label: string | null;
   inbox_priv: string; // base64url X25519 private key (32 bytes)
   inbox_pub: string;  // base64url X25519 public key (32 bytes)
   created_at: number;
   expires_at: number | null;
-  // Other fields flow through
   [key: string]: unknown;
 };
 

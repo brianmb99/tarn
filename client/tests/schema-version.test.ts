@@ -75,6 +75,9 @@ class VersionMockClient implements ITarnClient {
   async deleteEntry(): Promise<{ txid: string }> {
     return { txid: 'tx-del' };
   }
+  async batchDelete(): Promise<Array<{ txid: string }>> {
+    throw new Error('not used');
+  }
 
   async getEntries(type: string): Promise<DecryptedEntry[]> {
     return this.entries.filter((e) => e.tags.some((t) => t.name === 'Type' && t.value === type));

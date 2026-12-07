@@ -72,10 +72,30 @@ export type {
 // apps can pre-validate before calling `tarn.connections.createInvite()`.
 export { MAX_RECIPIENT_METADATA_BYTES } from './sharing.js';
 
-// Agent write access primitives (Section 11, slim v1). Exported standalone
-// so agent CLIs can seal inbox items without pulling in the full SDK.
+// Agent write access (§11). Agent CLIs should import these from the
+// standalone `tarn-client/agent-seal` entry point instead, which doesn't load
+// the rest of the SDK.
 export {
+  AGENT_KEY_PREFIX,
+  AGENT_INBOX_HPKE_INFO,
+  MAX_AGENT_ITEM_BYTES,
+  MAX_AGENT_ITEMS_PER_REQUEST,
+  AgentKeyError,
+  AgentSubmitError,
+  parseAgentKey,
+  encodeAgentKey,
+  buildAgentItemAAD,
+  generateInboxKeyPair,
   sealAgentItem,
   openAgentItem,
-  buildAgentItemAAD,
+  submitAgentItems,
 } from './agent-seal.js';
+export type { AgentKey, SealedAgentItem, AgentSubmitResult } from './agent-seal.js';
+export type {
+  CreatedAgentGrant,
+  AgentGrantInfo,
+  OpenedAgentItem,
+  RejectedAgentItem,
+  AgentItemPage,
+  AgentItemRef,
+} from './client/namespaces/agent-grants.js';

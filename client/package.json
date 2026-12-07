@@ -9,6 +9,10 @@
     ".": {
       "types": "./dist/types/index.d.ts",
       "import": "./dist/esm/index.js"
+    },
+    "./agent-seal": {
+      "types": "./dist/types/agent-seal.d.ts",
+      "import": "./dist/esm/agent-seal.js"
     }
   },
   "files": [

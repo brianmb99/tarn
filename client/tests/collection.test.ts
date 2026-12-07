@@ -80,13 +80,15 @@ class MockTarnClient implements ITarnClient {
     type: string;
     items: Array<Record<string, unknown>>;
     extraTagsPerItem: Tag[][];
+    opts: { idempotencyKey?: string } | undefined;
   }> = [];
   async batchCreate(
     type: string,
     items: Array<Record<string, unknown>>,
     extraTagsPerItem: Tag[][] = [],
+    opts?: { idempotencyKey?: string },
   ): Promise<Array<{ txid: string; shareKey: string | null }>> {
-    this.batchCreateCalls.push({ type, items, extraTagsPerItem });
+    this.batchCreateCalls.push({ type, items, extraTagsPerItem, opts });
     const out: Array<{ txid: string; shareKey: string | null }> = [];
     for (let i = 0; i < items.length; i++) {
       const item = items[i]!;
@@ -131,6 +133,22 @@ class MockTarnClient implements ITarnClient {
     this.deleteCalls.push({ targetTxid, type, extraTags });
     this.entries = this.entries.filter((e) => e.txid !== targetTxid);
     return { txid: this.#nextTxid() };
+  }
+
+  batchDeleteCalls: Array<{
+    type: string;
+    items: Array<{ txid: string; extraTags?: Tag[] }>;
+    opts: { idempotencyKey?: string } | undefined;
+  }> = [];
+  async batchDelete(
+    type: string,
+    items: Array<{ txid: string; extraTags?: Tag[] }>,
+    opts?: { idempotencyKey?: string },
+  ): Promise<Array<{ txid: string }>> {
+    this.batchDeleteCalls.push({ type, items, opts });
+    const targets = new Set(items.map((i) => i.txid));
+    this.entries = this.entries.filter((e) => !targets.has(e.txid));
+    return items.map(() => ({ txid: this.#nextTxid() }));
   }
 
   async getEntries(type: string): Promise<DecryptedEntry[]> {
