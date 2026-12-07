@@ -44,6 +44,7 @@ The generator requires Python with `reportlab` and `markdown-it-py` (`python -m 
 
 ## Development
 
+- Node 22.12 or newer (Wrangler 4 requires it; CI uses Node 22)
 - API local dev: `cd api && npx wrangler dev --port 8787`
 - Unit tests: `npm run test:unit` (routes through `tsx` so JS test files can import the in-progress `.ts` source modules in `client/src/`)
 - Integration tests: `npm run test:e2e -- http://localhost:8787` (and `test:client`, `test:auth`, `test:apps-e2e`, `test:security`, `test:share`, `test:share-log`, `test:handshake`, `test:recovery`, `test:sessions`, `test:invites`)
