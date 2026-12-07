@@ -2253,7 +2253,7 @@ All require a user JWT with an `app` claim and are scoped to the JWT's `(data_lo
 
 **The server cannot see:** item plaintext, or the inbox private keys (they live only in the encrypted grant record).
 
-**An agent can see:** only the server's responses to its own submissions (counts and remaining caps).
+**An agent can see:** only the server's responses to its own submissions (counts and remaining caps). `remaining.account_waiting` is account-wide, so it reveals how many items are waiting across all of the account's grants, including other agents' and other apps'.
 
 ### 11.6 Batch Tombstones
 
