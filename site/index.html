@@ -297,16 +297,15 @@
   <main>
     <section id="what">
       <h2>What is Tarn?</h2>
-      <p>Tarn is a platform for encrypted, permanent storage on Arweave. Apps can use it to give users control over their data with client-side encryption.</p>
-      <p>Data is encrypted on the device before it leaves. The server stores ciphertext. Keys derive from a password or passkey and stay on the client. Users authenticate with signature-based challenge-response. The API caches data from Arweave and can rebuild its index when needed.</p>
-      <p>Arweave charges once for storage, so data persists without recurring fees.</p>
+      <p>Tarn is a platform for encrypted, permanent storage on Arweave. Apps can use it to give users control over their data.</p>
+      <p>Users keep their encryption keys. If the app shuts down, the data stays on Arweave and remains readable.</p>
     </section>
 
     <section id="how">
       <h2>How it works</h2>
-      <p>Apps encrypt data in the browser, send encrypted blobs to the API, and the API writes them to Arweave. Keys are derived from a password (memory-hard KDF) or a passkey (WebAuthn PRF extension). Users sign in with challenge-response signing.</p>
-      <p>The API layer caches data for fast reads and can be reconstructed from Arweave at any time. Users can recover access with a 24-word account key.</p>
-      <p>See the <a href="https://github.com/brianmb99/tarn/blob/dev/docs/TARN_PROTOCOL.md">protocol spec</a> for details on key derivation, authentication, and data tagging.</p>
+      <p>Apps encrypt data on the device before it leaves. The server only stores encrypted data. Keys come from your password or a passkey and never leave the device. Sign-in proves you hold the key without sending a password.</p>
+      <p>Data is written to Arweave, which charges once with no recurring fees. The API caches data for fast reads and can rebuild its index from Arweave at any time. A 24-word account key lets you recover access if you lose your password.</p>
+      <p>See the <a href="https://github.com/brianmb99/tarn/blob/dev/docs/TARN_PROTOCOL.md">protocol spec</a> for details.</p>
     </section>
 
     <section id="for">
@@ -328,7 +327,7 @@
         <li><a href="https://github.com/brianmb99/tarn/tree/dev">GitHub</a> — Source, protocol docs, tests</li>
         <li><a href="https://github.com/brianmb99/tarn/blob/dev/docs/TARN_PROTOCOL.md">Protocol spec</a> — Key derivation, authentication, encryption, Arweave tags</li>
         <li><a href="https://github.com/brianmb99/tarn/tree/dev/api">API</a> — Cloudflare Worker implementation</li>
-        <li><a href="https://github.com/brianmb99/tarn/tree/dev/client">Client SDK</a> — TypeScript library with schema-first collections</li>
+        <li><a href="https://github.com/brianmb99/tarn/tree/dev/client">Client SDK</a> — TypeScript SDK for apps</li>
       </ul>
     </section>
   </main>
