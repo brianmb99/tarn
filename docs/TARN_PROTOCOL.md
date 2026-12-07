@@ -2104,176 +2104,140 @@ For most use cases (private reading lists, friend-circle apps), these properties
 
 ## Agent Write Access (Section 11, slim v1)
 
-**Purpose:** Allow users to grant external agents (e.g., CLIs, MCP servers) revocable, write-only access to drop encrypted items into an inbox. The user's app fetches, decrypts, validates, and processes them asynchronously.
+**Purpose:** let a user give an external agent (CLI, MCP server, script) a revocable, write-only key that drops end-to-end encrypted items into an inbox. The user's app later fetches, opens, validates and processes them.
 
-**Key principles:**
-- **Write-only:** agents cannot read existing data or even their own prior submissions
-- **Revocable:** instant server-side revocation with 5-second cache TTL (like sessions)
-- **Capped:** per-grant lifetime (10,000 items), daily (3,000 items), and waiting-items (5,000) limits
-- **HPKE-sealed:** items encrypted client-side to a per-grant inbox keypair; server sees only ciphertext
-- **Idempotent:** submissions are uniquely identified by `(grant_id, item_id)`; duplicates are no-ops
+**Properties:**
+- **Write-only.** An agent can submit items; it cannot read the inbox, its own prior submissions, or any other data.
+- **Zero-knowledge.** Items are HPKE-sealed to a per-grant X25519 inbox key whose private half exists only inside the user's encrypted `tarn-agent-grants-v1` record. The server stores ciphertext.
+- **Revocable.** Revocation takes effect for the next submission (checked inside the write transaction) and deletes the grant's waiting items.
+- **Capped.** Per-grant lifetime, daily and waiting-item caps, enforced atomically; at most 10 active grants per account.
+- **Idempotent.** `(grant_id, item_id)` is unique while the item is waiting; resubmitting is a no-op reported as `duplicate`.
 
-### 11.1 Grant Creation
+### 11.1 Agent Key
 
-**Endpoint:** `POST /api/v1/agent-grants` (user JWT auth)
+The user's app hands the agent one opaque string, the **agent key**. Version 1:
 
-The server generates:
-- `grant_id`: random UUID
-- `secret`: 32-byte random, base64url-encoded bearer token
+```
+agent_key = "tarnak1." || base64url(layout)          (RFC 4648 §5, no padding)
 
-The server stores only `SHA-256(secret)` in the `agent_grants` table. The plaintext `secret` is returned once to the user and never persists.
+layout (81 + app_len bytes):
+  offset  size     field
+  0       16       grant_id   (raw bytes; the API form is base64url, 22 chars)
+  16      32       secret     (raw bytes; the bearer form is base64url, 43 chars)
+  48      32       inbox_pub  (X25519 public key, RFC 7748 encoding)
+  80      1        app_len    (1-255)
+  81      app_len  app        (UTF-8)
+```
 
-**Response:**
+Parsers MUST:
+- require the prefix `tarnak<version>.` and reject any version other than `1` (a future layout gets a new version, never a reinterpretation of v1);
+- require canonical unpadded base64url (no `=`, no `+`/`/`, zero trailing bits), so each key has exactly one spelling;
+- require `app_len >= 1` and total length exactly `81 + app_len`, and a valid UTF-8 `app`.
+
+The SDK implements this in `tarn-client/agent-seal` (`encodeAgentKey`, `parseAgentKey`). The key does not carry the API origin; the agent is configured with it separately.
+
+### 11.2 Grant Creation
+
+**Endpoint:** `POST /api/v1/agent-grants`, user JWT (role `user` with an `app` claim).
+
+**Request:** `{ "expires_at"?: <unix seconds> }`. `expires_at` must be in the future and at most 10 years out. The grant's `app` is always the JWT's `app`; a body `app` is ignored.
+
+The server generates a 16-byte `grant_id` and a 32-byte `secret` with `crypto.getRandomValues`, stores `hex(SHA-256(secret_bytes))` and returns the secret exactly once:
+
 ```json
 {
-  "grant_id": "...",
-  "secret": "...",  // shown only once
+  "grant_id": "q0fJx0m1o7c3hQ4o2b9b7A",
+  "secret": "<43-char base64url>",
   "app": "bookish",
   "created_at": 1733558400,
   "expires_at": null,
   "caps": {
     "lifetime_items": 10000,
     "daily_items": 3000,
-    "waiting_items": 5000
+    "waiting_items": 5000,
+    "items_per_request": 100,
+    "item_plaintext_bytes": 16384
   }
 }
 ```
 
-**Caps:**
-- **Lifetime items:** cumulative items accepted over the grant's lifetime (10,000)
-- **Daily items:** items accepted per UTC day (3,000); resets at midnight UTC
-- **Waiting items:** maximum unconsumed items in `agent_inbox` for this grant (5,000)
-- **Active grants per account:** 10
+`201` on success. `429 { "error", "active": 10, "max": 10 }` when the account already has 10 active (not revoked, not expired) grants across all apps; the count and the insert are a single SQL statement, so concurrent creates cannot overshoot.
 
-Grants have no expiry by default; pass `expires_at` (Unix timestamp) for time-limited keys.
+**Client side (`tarn.agentGrants.create({ label?, expiresAt? })`):**
+1. Generate an X25519 keypair (`@hpke/core` `DhkemX25519HkdfSha256`).
+2. Create the server grant.
+3. Add `{ grant_id, label, inbox_priv, inbox_pub, created_at, expires_at }` (keys base64url) to the `tarn-agent-grants-v1` record, a `tarn-share-state` entry (`Eid = tarn-agent-grants-v1`) encrypted like every other entry and mirroring `tarn-issued-invites-v1`. Record writes are serialized per client.
+4. Return `encodeAgentKey(grant_id, secret, inbox_pub, app)`.
 
-### 11.2 Agent Submission
+If step 3 fails, the client revokes the server grant and throws: it never returns a key whose items could not be opened. The secret is never stored client-side.
 
-**Endpoint:** `POST /api/v1/agent-inbox/:grant_id/items` (bearer auth: `Authorization: Bearer <secret>`)
+### 11.3 Agent Submission
 
-**Request:**
-```json
-{
-  "items": [
-    {
-      "item_id": "uuid-or-idempotency-key",
-      "enc": "base64-HPKE-encapsulated-key",
-      "ct": "base64-ciphertext"
-    }
-  ]
-}
-```
-
-- **Batch size:** up to 100 items per call
-- **Item size:** `enc + ct` combined ≤ ~32 KiB (16 KiB plaintext with base64 overhead)
-- **HPKE suite:** DHKEM-X25519, HKDF-SHA-256, AES-256-GCM (same as sharing)
-- **Info:** `"tarn-agent-inbox-v1"`
-- **AAD:** `length(app) || app || length(grant_id) || grant_id || length(item_id) || item_id`
-  - Each field length-prefixed with 4-byte big-endian uint32
-  - Binds the ciphertext to `(app, grant_id, item_id)` so the server cannot move items between grants
-
-**Idempotency:** submissions with duplicate `(grant_id, item_id)` are no-ops (PRIMARY KEY constraint). Clients should use deterministic or UUID item IDs.
-
-**Response:**
-```json
-{
-  "accepted": 42,
-  "duplicates": 0,
-  "remaining": {
-    "lifetime": 9958,
-    "daily": 2958
-  }
-}
-```
-
-**Error responses:**
-- `401`: invalid or missing secret
-- `403`: grant revoked, expired, or not found
-- `429`: cap exceeded (lifetime, daily, or waiting items); includes `remaining` counts
-- `400`: validation failure (missing fields, too many items, item too large)
-
-**Rate limiting:** bad secrets are rate-limited per IP (10 attempts per minute). Requests with valid secrets are throttled by the grant's caps, not by IP.
-
-### 11.3 User Fetch
-
-**Endpoint:** `GET /api/v1/agent-inbox?grant_id=<id>` (user JWT auth, `grant_id` optional)
-
-Returns all waiting items for the user's grants (or one grant if filtered):
+**Endpoint:** `POST /api/v1/agent-inbox/:grant_id/items`, `Authorization: Bearer <secret>`.
 
 ```json
-{
-  "items": [
-    {
-      "grant_id": "...",
-      "item_id": "...",
-      "enc": "...",
-      "ct": "...",
-      "received_at": 1733558400
-    }
-  ],
-  "count": 1
-}
+{ "items": [ { "item_id": "book-42", "enc": "<base64url, 32 bytes>", "ct": "<base64url>" } ] }
 ```
 
-The user's app decrypts each item with its stored inbox private key, validates the payload, and processes it (e.g., creates entries, updates UI).
+- 1-100 items per request. `item_id` matches `^[A-Za-z0-9_.:-]{1,128}$`.
+- Plaintext ≤ 16384 bytes, so `ct` ≤ 16400 bytes (AES-GCM tag included).
+- **HPKE** (RFC 9180, base mode): DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-256-GCM; `info = "tarn-agent-inbox-v1"`.
+- **AAD** = `u32be(len(app)) || app || u32be(len(grant_id)) || grant_id || u32be(len(item_id)) || item_id` (UTF-8, `grant_id` in its base64url form). Opening as a different app, grant or item fails, so the server cannot move or rename items undetected.
 
-### 11.4 Acknowledgment
+The SDK provides `sealAgentItem(agentKey, itemId, plaintext)` and `submitAgentItems({ apiBase, agentKey, items })`.
 
-**Endpoint:** `POST /api/v1/agent-inbox/ack` (user JWT auth)
-
+**Success `200`:**
 ```json
-{
-  "items": [
-    { "grant_id": "...", "item_id": "..." }
-  ]
-}
+{ "accepted": 41, "duplicate": 1, "remaining": { "lifetime": 9959, "daily": 2959, "waiting": 4959 } }
 ```
+`duplicate` counts items not stored because the same `(grant_id, item_id)` is already waiting or appears earlier in the same request (first occurrence wins). Duplicates consume no caps. Dedup lasts only while an item is waiting: after it is acked, the same `item_id` is accepted again.
 
-Deletes acknowledged items from `agent_inbox`. Response: `{ "deleted": N }`.
+**Status codes:**
 
-### 11.5 Revocation
+| Status | When | Body |
+|---|---|---|
+| `401` | `Authorization` missing, not `Bearer`, or not exactly 32 bytes of canonical base64url | `{ "error" }` |
+| `403` | wrong secret, unknown or malformed `grant_id`, revoked, or expired grant | always exactly `{ "error": "forbidden" }` |
+| `429` | per-IP bad-auth limit | `{ "error", "retry_after" }` + `Retry-After` |
+| `429` | a grant cap would be exceeded; nothing from the request is stored | `{ "error", "cap": "lifetime"\|"daily"\|"waiting", "accepted": 0, "remaining": { lifetime, daily, waiting } }`; `Retry-After` (seconds to UTC midnight) for `daily` |
+| `400` | malformed JSON or items | `{ "error" }` |
+| `413` | an item over the plaintext limit, or an oversized body | `{ "error" }` |
 
-**Endpoint:** `DELETE /api/v1/agent-grants/:grant_id` (user JWT auth)
+The 403 cases are deliberately indistinguishable (same status, body and code path; unknown grants are compared against a dummy hash). The secret check is a constant-time comparison of SHA-256 digests.
 
-Marks the grant `revoked_at = now()` and deletes all waiting items for that grant. Revocation is enforced via a 5-second per-isolate cache (same as sessions), so new submissions are blocked within seconds.
+**Bad-auth limiter.** Every 403 increments a per-IP counter in KV (keyed by a salted hash of `CF-Connecting-IP`, hourly window). At 60 failures in the hour, that IP gets 429 before any grant lookup, even with a valid secret. 401s don't count.
 
-### 11.6 Metadata Exposure
+**Atomic caps.** A submission runs as one D1 transaction:
+1. A conditional `UPDATE agent_grants` reserves `n` (new, non-duplicate items) only if the grant is not revoked or expired and `items_used + n ≤ 10000`, `today's count + n ≤ 3000` and `waiting + n ≤ 5000`, and stamps a fresh `reserve_token`.
+2. Each `INSERT OR IGNORE` into `agent_inbox` selects from `agent_grants WHERE reserve_token = <token>`, so nothing is inserted if the reservation matched no row.
 
-**What the server sees:**
-- Grant ID, account DLK, app name
-- Item count, size, timing
-- Ciphertext blobs (`enc`, `ct`)
+If a concurrent request lands one of the same `item_id`s first, the unused reservation is released afterwards. Races can therefore only under-use a cap, never exceed it. A per-isolate 5-second grant cache speeds up authentication only; revocation and expiry are always re-checked inside the transaction.
 
-**What the server cannot see:**
-- Plaintext item content (HPKE-sealed to user's inbox keypair)
-- Item semantics (the `item_id` is opaque)
+### 11.4 User Endpoints
 
-**What agents see:**
-- Only what they submit; they cannot read the inbox or other agents' items
+All require a user JWT with an `app` claim and are scoped to the JWT's `(data_lookup_key, app)`. Another account's (or another app's) grants and items are invisible: revoke answers 404, and fetch and ack behave as if the items don't exist.
 
-### 11.7 Batch Delete (Op=tombstone)
+**List:** `GET /api/v1/agent-grants` → `{ "grants": [ { grant_id, created_at, expires_at, revoked_at, last_used_at, items_used, items_today, waiting } ] }`. Never returns secrets or hashes. The SDK's `tarn.agentGrants.list()` adds `label` and `has_local_key` from the grant record.
 
-The existing `POST /api/v1/entries/batch` endpoint now supports tombstone operations. Each entry can include `Op=tombstone` and `Ref=<txid>` tags to delete an existing entry. Tombstone operations count as one write hit for rate limiting, same as creates.
+**Fetch:** `GET /api/v1/agent-inbox?grant_id=&after=&limit=` → `{ "items": [ { seq, grant_id, item_id, enc, ct, received_at } ], "next_cursor": <seq>|null }`, oldest first. `limit` is 1-200 (default 100). Pass `next_cursor` as `after` for the next page. `tarn.agentGrants.fetchPending()` opens each item with the grant's inbox key and verifies the AAD; items that fail to open, or whose grant has no key in the record, are returned in `rejected` (`reason: "open_failed" | "no_local_key"`) so the app can ack and discard them.
 
-**Example batch with mixed creates and deletes:**
-```json
-{
-  "entries": [
-    {
-      "data": "base64-encrypted-blob",
-      "tags": [
-        { "name": "App", "value": "bookish" },
-        { "name": "Type", "value": "books" },
-        { "name": "Lk", "value": "..." },
-        { "name": "Op", "value": "tombstone" },
-        { "name": "Ref", "value": "prior-txid-to-delete" }
-      ]
-    }
-  ]
-}
-```
+**Ack:** `POST /api/v1/agent-inbox/ack` with `{ "items": [ { grant_id, item_id } ] }` (1-500) → `{ "deleted": N }`. Acking frees waiting-cap space; it does not refund lifetime or daily usage.
 
-Tombstones are uploaded to Arweave (for auditability and permanent record) and cached in D1 like any other entry.
+**Revoke:** `DELETE /api/v1/agent-grants/:grant_id` → `{ "revoked": true, grant_id, deleted_items, already_revoked }`. It sets `revoked_at` and deletes the grant's waiting items in one transaction, is idempotent, and answers 404 for unknown or unowned grants. `tarn.agentGrants.revoke()` then removes the key from the grant record, including after a 404, so a retry converges.
+
+### 11.5 Metadata Exposure
+
+**The server sees:** grant id, owning account (DLK) and app; item ids, counts, sizes and timing; the source IP of agent requests; ciphertext.
+
+**The server cannot see:** item plaintext, or the inbox private keys (they live only in the encrypted grant record).
+
+**An agent can see:** only the server's responses to its own submissions (counts and remaining caps).
+
+### 11.6 Batch Tombstones
+
+`POST /api/v1/entries/batch` accepts tombstones: entries tagged `Op=tombstone` and `Ref=<txid>`, with the same encrypted `{ tombstone: true, ref }` body as `DELETE /api/v1/entries/:id`. Every tombstone must have a `Ref` (400 otherwise) naming an entry owned by the caller (404 otherwise, same as the single-entry path). A batch of up to 25 creates and/or tombstones counts as one write-rate-limit hit. It honours `X-Idempotency-Key` like any batch: a retry with the same key and the same entries returns the stored result or resumes a partial batch.
+
+SDK: `tarn.<collection>.batchDelete(primaryKeys)`, `tarn.advanced.entries.batchDelete(type, [{ txid }], { idempotencyKey })`, and the `{ idempotencyKey }` option on `batchCreate`.
 
 ---
 
