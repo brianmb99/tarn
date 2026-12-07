@@ -46,9 +46,10 @@ export class AgentGrantsNamespace {
    * and must be saved by the caller.
    */
   async create(opts?: { expiresAt?: number }): Promise<AgentGrantRecord> {
-    return this.#client.createAgentGrant({
-      expires_at: opts?.expiresAt
-    });
+    const createOpts = opts?.expiresAt !== undefined
+      ? { expires_at: opts.expiresAt }
+      : undefined;
+    return this.#client.createAgentGrant(createOpts);
   }
 
   /**

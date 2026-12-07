@@ -41,14 +41,15 @@ export async function sealAgentItem(
   const infoBytes = new TextEncoder().encode(info);
   
   const sender = await suite.createSenderContext({
-    recipientPublicKey: inboxPubKey,
-    info: infoBytes,
+    recipientPublicKey: inboxPubKey as any,
+    info: infoBytes as any,
   });
 
-  const ct = await sender.seal(payload, aad);
+  const ctBuffer = await sender.seal(payload, aad);
+  const ct = new Uint8Array(ctBuffer as ArrayBuffer);
 
   return {
-    enc: bytesToBase64(sender.enc),
+    enc: bytesToBase64(new Uint8Array(sender.enc as ArrayBuffer)),
     ct: bytesToBase64(ct),
   };
 }
@@ -79,12 +80,13 @@ export async function openAgentItem(
   const infoBytes = new TextEncoder().encode(info);
 
   const recipient = await suite.createRecipientContext({
-    recipientKey: inboxPrivKey,
-    enc: encBytes,
-    info: infoBytes,
+    recipientKey: inboxPrivKey as any,
+    enc: encBytes as any,
+    info: infoBytes as any,
   });
 
-  return await recipient.open(ctBytes, aad);
+  const plainBuffer = await recipient.open(ctBytes as any, aad as any);
+  return new Uint8Array(plainBuffer as ArrayBuffer);
 }
 
 /**

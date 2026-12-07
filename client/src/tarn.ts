@@ -10,6 +10,7 @@
 // intentionally not imported from the server — the client library is
 // independently distributable and should not depend on server internals.
 
+import { x25519 } from '@noble/curves/ed25519';
 import {
   deriveAllKeys,
   deriveRecoveryKey,
@@ -8124,7 +8125,7 @@ export class TarnClient {
         const inboxPriv = base64UrlToBytes(grant.inbox_priv);
         const aad = buildAgentItemAAD(this.#appId, item.grant_id, item.item_id);
         const plaintext = await openAgentItem(item.enc, item.ct, inboxPriv, 'tarn-agent-inbox-v1', aad);
-        const decoded = JSON.parse(TEXT_DECODER.decode(plaintext));
+        const decoded = JSON.parse(new TextDecoder().decode(plaintext));
 
         decrypted.push({
           grant_id: item.grant_id,
@@ -8178,15 +8179,9 @@ export class TarnClient {
     }
 
     // Build batch entries with Op=tombstone
+    // The API validates ownership; we just build minimal tombstone entries
     const entries = [];
     for (const item of items) {
-      // Load the target entry to get its blob for the tombstone
-      const target = await this.#getEntryByTxid(item.txid);
-      if (!target) {
-        console.warn(`[TarnClient] batchDelete: target ${item.txid} not found, skipping`);
-        continue;
-      }
-
       // Build tombstone tags
       const tags = [
         { name: 'App', value: this.#appId },
@@ -8197,16 +8192,12 @@ export class TarnClient {
         ...(item.extraTags || []),
       ];
 
-      // Tombstone payload is minimal (just the tags)
-      const tombstoneData = new Uint8Array(1); // Minimal payload
+      // Tombstone payload is minimal (just one byte)
+      const tombstoneData = new Uint8Array(1);
       entries.push({
         data: bytesToBase64(tombstoneData),
         tags,
       });
-    }
-
-    if (entries.length === 0) {
-      return []; // No valid targets
     }
 
     const payload: any = { entries };
