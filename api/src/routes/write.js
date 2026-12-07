@@ -251,17 +251,17 @@ export async function handleBatchCreate(request, env, ctx, cors) {
       return errorResponse(`entries[${i}]: App tag does not match authenticated app`, 403, cors);
     }
 
-    // Check if this is a tombstone operation
-    const opTag = tagValue(entry.tags, 'Op');
-    if (opTag === 'tombstone') {
-      // Validate tombstone has Ref tag
+    // Tombstones (Op=tombstone, Ref=<txid>) get the same ownership check as
+    // DELETE /entries/:id: the target must exist and belong to this account.
+    if (tagValue(entry.tags, 'Op') === 'tombstone') {
       const refTag = tagValue(entry.tags, 'Ref');
       if (!refTag) {
-        return errorResponse(`entries[${i}]: tombstone operation requires Ref tag`, 400, cors);
+        return errorResponse(`entries[${i}]: Op=tombstone requires a Ref tag`, 400, cors);
       }
-      entry._isTombstone = true;
-    } else {
-      entry._isTombstone = false;
+      const target = await getEntryByTxid(env.DB, refTag);
+      if (!target || (target.lookup_key && target.lookup_key !== auth.data_lookup_key)) {
+        return errorResponse(`entries[${i}]: tombstone Ref entry not found`, 404, cors);
+      }
     }
 
     // Decode and check size

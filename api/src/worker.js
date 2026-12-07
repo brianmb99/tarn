@@ -44,6 +44,7 @@ import {
 } from './routes/invites.js';
 import {
   handleCreateAgentGrant,
+  handleListAgentGrants,
   handleRevokeAgentGrant,
   handleFetchAgentInbox,
   handleAckAgentInbox,
@@ -326,31 +327,27 @@ export default {
         return await handleGetHealthReport(request, env, ctx, cors);
       }
 
-      // Agent grants (authenticated user)
+      // Agent write access (§11). User endpoints take a JWT; the submit
+      // endpoint takes the agent's bearer secret.
       if (path === '/api/v1/agent-grants' && method === 'POST') {
         return await handleCreateAgentGrant(request, env, ctx, cors);
       }
-      if (path.startsWith('/api/v1/agent-grants/') && method === 'DELETE') {
-        const grantId = path.slice('/api/v1/agent-grants/'.length);
-        if (grantId && !grantId.includes('/')) {
-          return await handleRevokeAgentGrant(request, env, ctx, grantId, cors);
-        }
+      if (path === '/api/v1/agent-grants' && method === 'GET') {
+        return await handleListAgentGrants(request, env, ctx, cors);
       }
-
-      // Agent inbox management (authenticated user)
+      const agentGrantMatch = path.match(/^\/api\/v1\/agent-grants\/([^/]+)$/);
+      if (agentGrantMatch && method === 'DELETE') {
+        return await handleRevokeAgentGrant(request, env, ctx, agentGrantMatch[1], cors);
+      }
       if (path === '/api/v1/agent-inbox' && method === 'GET') {
         return await handleFetchAgentInbox(request, env, ctx, cors);
       }
       if (path === '/api/v1/agent-inbox/ack' && method === 'POST') {
         return await handleAckAgentInbox(request, env, ctx, cors);
       }
-
-      // Agent inbox submission (bearer auth with agent secret)
-      if (path.match(/^\/api\/v1\/agent-inbox\/[^/]+\/items$/) && method === 'POST') {
-        const grantId = path.slice('/api/v1/agent-inbox/'.length, -'/items'.length);
-        if (grantId) {
-          return await handleAgentInboxSubmit(request, env, ctx, grantId, cors);
-        }
+      const agentSubmitMatch = path.match(/^\/api\/v1\/agent-inbox\/([^/]+)\/items$/);
+      if (agentSubmitMatch && method === 'POST') {
+        return await handleAgentInboxSubmit(request, env, ctx, agentSubmitMatch[1], cors);
       }
 
       return errorResponse('Not found', 404, cors);
