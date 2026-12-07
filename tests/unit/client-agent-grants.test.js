@@ -229,7 +229,7 @@ describe('TarnClient agent grants — end to end against the real worker', () =>
 
     assert.deepEqual(
       await getAgentKeyStatus({ apiBase: API, agentKey: grant.agent_key, fetch: agentFetch }),
-      { lifetime: 9998, daily: 2998, waiting: 4998, account_waiting: 1998 },
+      { lifetime: 9998, daily: 2998, waiting: 998, account_waiting: 1998 },
     );
 
     assert.deepEqual(await client.revokeAgentGrant(grant.grant_id), { revoked: true, deleted_items: 2 });

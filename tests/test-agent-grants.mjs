@@ -118,7 +118,7 @@ await test('round trip: create → seal → submit → fetchPending (opened) →
   ];
   const sub = await submitAgentItems({ apiBase: API_BASE, agentKey: grant.agent_key, items, fetch: agentFetch(ip) });
   assertEq([sub.accepted, sub.duplicate], [2, 0], 'submit counts');
-  assertEq(sub.remaining, { lifetime: 9998, daily: 2998, waiting: 4998, account_waiting: 1998 }, 'remaining');
+  assertEq(sub.remaining, { lifetime: 9998, daily: 2998, waiting: 998, account_waiting: 1998 }, 'remaining');
 
   const page = await tarn.fetchPendingAgentItems();
   assertEq(page.rejected, [], 'rejected');
@@ -232,28 +232,43 @@ await test('8 KiB item: stored in D1 as an 8192-byte BLOB, fetched and opened in
   assertEq((await rawSubmit(ip, key.grantId, key.secret, [over])).status, 413, 'oversize');
 });
 
-await test('account waiting cap: 2,000 across grants; 429 account_waiting; ack frees space', async () => {
+await test('per-grant waiting cap stops one grant at 1,000; account cap stops the account at 2,000; ack frees space', async () => {
   const tarn = await newUser();
   const a = await tarn.createAgentGrant();
   const b = await tarn.createAgentGrant();
-  const fetchA = agentFetch(testIp());
-  for (let chunk = 0; chunk < 20; chunk++) {
-    const items = await Promise.all(Array.from({ length: 100 }, (_, i) =>
-      sealAgentItem(a.agent_key, `a-${chunk}-${i}`, 'x')));
-    const r = await submitAgentItems({ apiBase: API_BASE, agentKey: a.agent_key, items, fetch: fetchA });
-    assertEq(r.accepted, 100, `chunk ${chunk}`);
-  }
-  const optsB = { apiBase: API_BASE, agentKey: b.agent_key, fetch: agentFetch(testIp()) };
-  const err = await submitAgentItems({ ...optsB, items: [await sealAgentItem(b.agent_key, 'b1', 'y')] })
+  const c = await tarn.createAgentGrant();
+  const fill = async (grant, tag) => {
+    const fetchG = agentFetch(testIp());
+    for (let chunk = 0; chunk < 10; chunk++) {
+      const items = await Promise.all(Array.from({ length: 100 }, (_, i) =>
+        sealAgentItem(grant.agent_key, `${tag}-${chunk}-${i}`, 'x')));
+      const r = await submitAgentItems({ apiBase: API_BASE, agentKey: grant.agent_key, items, fetch: fetchG });
+      assertEq(r.accepted, 100, `${tag} chunk ${chunk}`);
+    }
+  };
+
+  // One grant is stopped at 1,000 while the account still has room.
+  await fill(a, 'a');
+  const optsA = { apiBase: API_BASE, agentKey: a.agent_key, fetch: agentFetch(testIp()) };
+  const grantErr = await submitAgentItems({ ...optsA, items: [await sealAgentItem(a.agent_key, 'a-more', 'y')] })
+    .catch((e) => e);
+  assert(grantErr instanceof AgentSubmitError, 'expected AgentSubmitError');
+  assertEq([grantErr.status, grantErr.body.cap, grantErr.body.accepted], [429, 'waiting', 0], 'per-grant cap');
+  assertEq(grantErr.body.remaining, { lifetime: 9000, daily: 2000, waiting: 0, account_waiting: 1000 }, 'account has room');
+
+  // A second grant takes the account to 2,000; a third is stopped by the account cap.
+  await fill(b, 'b');
+  const optsC = { apiBase: API_BASE, agentKey: c.agent_key, fetch: agentFetch(testIp()) };
+  const err = await submitAgentItems({ ...optsC, items: [await sealAgentItem(c.agent_key, 'c1', 'y')] })
     .catch((e) => e);
   assert(err instanceof AgentSubmitError, 'expected AgentSubmitError');
-  assertEq([err.status, err.body.cap, err.body.accepted], [429, 'account_waiting', 0], 'cap');
-  assertEq(err.body.remaining, { lifetime: 10000, daily: 3000, waiting: 5000, account_waiting: 0 }, 'remaining');
-  assertEq((await getAgentKeyStatus(optsB)).account_waiting, 0, 'status check at the cap');
+  assertEq([err.status, err.body.cap, err.body.accepted], [429, 'account_waiting', 0], 'account cap');
+  assertEq(err.body.remaining, { lifetime: 10000, daily: 3000, waiting: 1000, account_waiting: 0 }, 'remaining');
+  assertEq((await getAgentKeyStatus(optsC)).account_waiting, 0, 'status check at the cap');
 
   const page = await tarn.fetchPendingAgentItems({ limit: 5 });
   assertEq(await tarn.ackAgentItems(page.items), 5, 'acked');
-  const ok = await submitAgentItems({ ...optsB, items: [await sealAgentItem(b.agent_key, 'b1', 'y')] });
+  const ok = await submitAgentItems({ ...optsC, items: [await sealAgentItem(c.agent_key, 'c1', 'y')] });
   assertEq([ok.accepted, ok.remaining.account_waiting], [1, 4], 'freed');
 });
 
@@ -267,7 +282,7 @@ await test('empty submit: status check returns remaining, writes nothing; 403 on
   const r = await submitAgentItems({ ...opts, items: [] });
   assertEq(r, {
     accepted: 0, duplicate: 0,
-    remaining: { lifetime: 9999, daily: 2999, waiting: 4999, account_waiting: 1999 },
+    remaining: { lifetime: 9999, daily: 2999, waiting: 999, account_waiting: 1999 },
   }, 'empty submit');
   assertEq(await getAgentKeyStatus(opts), r.remaining, 'getAgentKeyStatus');
   assertEq(

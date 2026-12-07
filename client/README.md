@@ -750,7 +750,7 @@ const { accepted, duplicate, remaining } = await submitAgentItems({ apiBase, age
 const { lifetime, daily, waiting, account_waiting } = await getAgentKeyStatus({ apiBase, agentKey });
 ```
 
-`item_id` is the idempotency key: resubmitting an id that is still waiting is reported as `duplicate` and needs no free capacity, so resending a request whose response was lost is safe. Each item's ciphertext is at most 8 KiB (8,176 bytes of plaintext), with up to 100 items per request. Per grant: 3,000 items per UTC day, 10,000 per lifetime, 5,000 waiting. Per account: 2,000 waiting items across all grants and 10 active grants. `submitAgentItems` throws `AgentSubmitError` with `status` and `body`: 403 for a revoked or invalid key, 429 with `cap` and `remaining` at a cap.
+`item_id` is the idempotency key: resubmitting an id that is still waiting is reported as `duplicate` and needs no free capacity, so resending a request whose response was lost is safe. Each item's ciphertext is at most 8 KiB (8,176 bytes of plaintext), with up to 100 items per request. Per grant: 3,000 items per UTC day, 10,000 per lifetime, 1,000 waiting. Per account: 2,000 waiting items across all grants and 10 active grants. `submitAgentItems` throws `AgentSubmitError` with `status` and `body`: 403 for a revoked or invalid key, 429 with `cap` and `remaining` at a cap.
 
 ---
 

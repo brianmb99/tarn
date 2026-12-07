@@ -10,7 +10,8 @@ import { timingSafeEqual } from './timing-safe.js';
 
 export const MAX_ITEMS_LIFETIME = 10_000;
 export const MAX_ITEMS_PER_DAY = 3_000;
-export const MAX_WAITING_ITEMS_PER_GRANT = 5_000;
+// Below the account cap, so one agent can't fill the account's whole inbox.
+export const MAX_WAITING_ITEMS_PER_GRANT = 1_000;
 // Across all of an account's grants (every app). With 8 KiB items this bounds
 // an account's waiting inbox at about 16 MB of D1.
 export const MAX_WAITING_ITEMS_PER_ACCOUNT = 2_000;

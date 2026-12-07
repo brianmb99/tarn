@@ -35,7 +35,7 @@ const JWT_SECRET = btoa('agent-grants-unit-test-secret-0123456789abcdef');
 const APP = 'bookish';
 const DLK_A = 'a'.repeat(64);
 const DLK_B = 'b'.repeat(64);
-const FULL = { lifetime: 10000, daily: 3000, waiting: 5000, account_waiting: 2000 };
+const FULL = { lifetime: 10000, daily: 3000, waiting: 1000, account_waiting: 2000 };
 const BASE = 'http://localhost';
 
 let env;
@@ -310,7 +310,7 @@ describe('POST /api/v1/agent-grants', () => {
       assert.equal(base64UrlToBytesStrict(g.grantId).length, 16);
       assert.equal(g.created.app, APP);
       assert.deepEqual(g.created.caps, {
-        lifetime_items: 10000, daily_items: 3000, waiting_items: 5000,
+        lifetime_items: 10000, daily_items: 3000, waiting_items: 1000,
         account_waiting_items: 2000, items_per_request: 100, item_ciphertext_bytes: 8192,
       });
     }
@@ -400,7 +400,7 @@ describe('agent round trip', () => {
     const sub = await submitAgentItems({ apiBase: BASE, agentKey: g.agentKey, items, fetch: agentFetch() });
     assert.deepEqual(sub, {
       accepted: 2, duplicate: 0,
-      remaining: { lifetime: 9998, daily: 2998, waiting: 4998, account_waiting: 1998 },
+      remaining: { lifetime: 9998, daily: 2998, waiting: 998, account_waiting: 1998 },
     });
 
     const page = await call('GET', '/api/v1/agent-inbox', { jwt: g.jwt });
@@ -600,25 +600,53 @@ describe('agent caps (429 with remaining counts)', () => {
     assert.equal(grantRow(g.grantId).day_count, 2);
   });
 
-  it('per-grant waiting cap: 5,000 unacked items per grant; acking frees space', async () => {
-    // With the 2,000 account cap a grant can't reach 5,000 through the API.
-    // To exercise the per-grant condition on its own, seed this grant's rows
-    // under an unrelated dlk so they count for the grant but not the account.
+  it('per-grant waiting cap: a single grant is stopped at 1,000 while the account still has room', async () => {
     const g = await newGrant();
-    seedWaiting(g.grantId, 'f'.repeat(64), 4999);
+    const sibling = await newGrant({ app: 'notes' });
+    for (let chunk = 0; chunk < 10; chunk++) {
+      const ids = Array.from({ length: 100 }, (_, i) => `w${chunk}-${i}`);
+      const r = await submitRaw(g.grantId, g.secret, await sealMany(g.agentKey, ids, () => 'x'));
+      assert.equal(r.status, 200, `chunk ${chunk}`);
+      assert.equal(r.body.accepted, 100);
+    }
+    assert.equal(waitingCount(g.grantId), 1000);
+
+    const over = await submitRaw(g.grantId, g.secret, await sealMany(g.agentKey, ['one-more']));
+    assert.equal(over.status, 429);
+    assert.equal(over.body.cap, 'waiting');
+    assert.equal(over.body.accepted, 0);
+    assert.deepEqual(over.body.remaining, {
+      lifetime: 9000, daily: 2000, waiting: 0, account_waiting: 1000,
+    }, 'the account still has 1,000 free slots');
+    assert.equal(over.headers.get('Retry-After'), null);
+    assert.equal(grantRow(g.grantId).items_used, 1000, 'failed reservation must not consume the cap');
+    assert.equal(waitingCount(g.grantId), 1000);
+
+    // The account's room is still usable by its other grants.
+    const other = await submitRaw(sibling.grantId, sibling.secret, await sealMany(sibling.agentKey, ['s1']));
+    assert.equal(other.status, 200);
+    assert.equal(other.body.remaining.account_waiting, 999);
+  });
+
+  it('per-grant waiting cap is all-or-nothing; acking frees space', async () => {
+    const g = await newGrant();
+    seedWaiting(g.grantId, DLK_A, 999);
 
     const over = await submitRaw(g.grantId, g.secret, await sealMany(g.agentKey, ['w1', 'w2']));
     assert.equal(over.status, 429);
     assert.equal(over.body.cap, 'waiting');
-    assert.deepEqual(over.body.remaining, { ...FULL, waiting: 1 });
-    assert.equal(over.headers.get('Retry-After'), null);
+    assert.deepEqual(over.body.remaining, { ...FULL, waiting: 1, account_waiting: 1001 });
+    assert.equal(waitingCount(g.grantId), 999, 'nothing from the request is stored');
 
     assert.equal((await submitRaw(g.grantId, g.secret, await sealMany(g.agentKey, ['w1']))).status, 200);
     assert.equal((await submitRaw(g.grantId, g.secret, await sealMany(g.agentKey, ['w2']))).body.cap, 'waiting');
 
-    env.DB.sql(`DELETE FROM agent_inbox WHERE grant_id = ? AND item_id = 'seed-1'`, g.grantId);
+    const ack = await call('POST', '/api/v1/agent-inbox/ack', {
+      jwt: g.jwt, body: { items: [{ grant_id: g.grantId, item_id: 'seed-1' }] },
+    });
+    assert.equal(ack.body.deleted, 1);
     assert.equal((await submitRaw(g.grantId, g.secret, await sealMany(g.agentKey, ['w2']))).status, 200);
-    assert.equal(waitingCount(g.grantId), 5000);
+    assert.equal(waitingCount(g.grantId), 1000);
   });
 
   it('concurrent submits never push a grant past its lifetime cap', async () => {
@@ -635,23 +663,25 @@ describe('agent caps (429 with remaining counts)', () => {
   it('a grant over its waiting cap does not affect other grants', async () => {
     const g1 = await newGrant();
     const g2 = await newGrant();
-    seedWaiting(g1.grantId, 'f'.repeat(64), 5000);
+    seedWaiting(g1.grantId, DLK_A, 1000);
     assert.equal((await submitRaw(g1.grantId, g1.secret, await sealMany(g1.agentKey, ['z']))).status, 429);
     assert.equal((await submitRaw(g2.grantId, g2.secret, await sealMany(g2.agentKey, ['z']))).status, 200);
   });
 
   it('account waiting cap: 2,000 across all of an account\'s grants and apps; 429 with remaining; acking frees space', async () => {
     const books = await newGrant();
+    const books2 = await newGrant();
     const notes = await newGrant({ app: 'notes' });
     const other = await newGrant({ dlk: DLK_B });
-    seedWaiting(books.grantId, DLK_A, 1500);
-    seedWaiting(notes.grantId, DLK_A, 499, 'notes');
+    seedWaiting(books.grantId, DLK_A, 900);
+    seedWaiting(books2.grantId, DLK_A, 900);
+    seedWaiting(notes.grantId, DLK_A, 199, 'notes');
 
     const over = await submitRaw(notes.grantId, notes.secret, await sealMany(notes.agentKey, ['n1', 'n2']));
     assert.equal(over.status, 429);
     assert.equal(over.body.cap, 'account_waiting');
     assert.equal(over.body.accepted, 0);
-    assert.deepEqual(over.body.remaining, { ...FULL, waiting: 5000 - 499, account_waiting: 1 });
+    assert.deepEqual(over.body.remaining, { ...FULL, waiting: 1000 - 199, account_waiting: 1 });
     assert.equal(over.headers.get('Retry-After'), null);
     assert.equal(grantRow(notes.grantId).items_used, 0, 'failed reservation must not consume the cap');
     assert.equal(accountWaiting(DLK_A), 1999);
@@ -661,7 +691,7 @@ describe('agent caps (429 with remaining counts)', () => {
     const last = await submitRaw(books.grantId, books.secret, await sealMany(books.agentKey, ['b1']));
     assert.equal(last.status, 200);
     assert.equal(last.body.remaining.account_waiting, 0);
-    for (const g of [books, notes]) {
+    for (const g of [books, books2, notes]) {
       const r = await submitRaw(g.grantId, g.secret, await sealMany(g.agentKey, ['more']));
       assert.equal(r.status, 429);
       assert.equal(r.body.cap, 'account_waiting');
@@ -686,8 +716,9 @@ describe('agent caps (429 with remaining counts)', () => {
   });
 
   it('account waiting cap is checked against the whole request, not per item', async () => {
-    const g = await newGrant();
-    seedWaiting(g.grantId, DLK_A, 1990);
+    const [filler1, filler2, g] = [await newGrant(), await newGrant(), await newGrant()];
+    seedWaiting(filler1.grantId, DLK_A, 1000);
+    seedWaiting(filler2.grantId, DLK_A, 990);
     const eleven = await sealMany(g.agentKey, Array.from({ length: 11 }, (_, i) => `x${i}`));
     const over = await submitRaw(g.grantId, g.secret, eleven);
     assert.equal(over.status, 429);
@@ -699,8 +730,10 @@ describe('agent caps (429 with remaining counts)', () => {
   });
 
   it('concurrent submits across grants and apps never push an account past 2,000 waiting', async () => {
+    const [filler1, filler2] = [await newGrant(), await newGrant()];
+    seedWaiting(filler1.grantId, DLK_A, 1000);
+    seedWaiting(filler2.grantId, DLK_A, 990);
     const grants = [await newGrant(), await newGrant(), await newGrant({ app: 'notes' })];
-    seedWaiting(grants[0].grantId, DLK_A, 1990);
     const jobs = [];
     for (const [gi, g] of grants.entries()) {
       for (const item of await sealMany(g.agentKey, Array.from({ length: 10 }, (_, i) => `c${gi}-${i}`))) {
@@ -739,7 +772,7 @@ describe('agent submit: duplicates and size/count limits', () => {
     r = await submitRaw(g.grantId, g.secret, [a, b, c, d]);
     assert.equal(r.status, 200);
     assert.deepEqual([r.body.accepted, r.body.duplicate], [0, 4]);
-    assert.deepEqual(r.body.remaining, { lifetime: 9996, daily: 2996, waiting: 4996, account_waiting: 1996 });
+    assert.deepEqual(r.body.remaining, { lifetime: 9996, daily: 2996, waiting: 996, account_waiting: 1996 });
 
     const row = grantRow(g.grantId);
     assert.equal(row.items_used, 4);
@@ -935,7 +968,7 @@ describe('status check: empty submit', () => {
     assert.equal(res.status, 200);
     assert.deepEqual(res.body, {
       accepted: 0, duplicate: 0,
-      remaining: { lifetime: 9960, daily: 2993, waiting: 4995, account_waiting: 1992 },
+      remaining: { lifetime: 9960, daily: 2993, waiting: 995, account_waiting: 1992 },
     });
 
     assert.deepEqual(grantRow(g.grantId), rowBefore, 'no cap, day or last_used_at change');
@@ -954,12 +987,14 @@ describe('status check: empty submit', () => {
 
   it('succeeds with zeros when every cap is exhausted, and counts against none of them', async () => {
     const g = await newGrant();
+    const sibling = await newGrant();
     setGrant(g.grantId, { items_used: 10000, day: utcDay(Date.now()), day_count: 3000 });
-    seedWaiting(g.grantId, DLK_A, 2000);
+    seedWaiting(g.grantId, DLK_A, 1000);
+    seedWaiting(sibling.grantId, DLK_A, 1000);
     for (let i = 0; i < 5; i++) {
       const res = await submitRaw(g.grantId, g.secret, []);
       assert.equal(res.status, 200);
-      assert.deepEqual(res.body.remaining, { lifetime: 0, daily: 0, waiting: 3000, account_waiting: 0 });
+      assert.deepEqual(res.body.remaining, { lifetime: 0, daily: 0, waiting: 0, account_waiting: 0 });
     }
     assert.equal(grantRow(g.grantId).items_used, 10000);
     assert.equal((await submitRaw(g.grantId, g.secret, await sealMany(g.agentKey, ['x']))).status, 429);
@@ -1042,12 +1077,14 @@ describe('agent submit retries', () => {
     assert.equal(waitingCount(g.grantId), 25);
   });
 
-  it('a retry still succeeds once the account is at its waiting cap', async () => {
-    const g = await newGrant();
-    seedWaiting(g.grantId, DLK_A, 1975);
+  it('a retry still succeeds once the grant and the account are at their waiting caps', async () => {
+    const [filler, g] = [await newGrant(), await newGrant()];
+    seedWaiting(filler.grantId, DLK_A, 1000);
+    seedWaiting(g.grantId, DLK_A, 975);
     const group = await sealMany(g.agentKey, Array.from({ length: 25 }, (_, i) => `book-${i}`));
     assert.equal((await submitRaw(g.grantId, g.secret, group)).status, 200);
     assert.equal(accountWaiting(DLK_A), 2000);
+    assert.equal(waitingCount(g.grantId), 1000);
     const retry = await submitRaw(g.grantId, g.secret, group);
     assert.equal(retry.status, 200);
     assert.deepEqual([retry.body.accepted, retry.body.duplicate], [0, 25]);

@@ -2154,7 +2154,7 @@ The server generates a 16-byte `grant_id` and a 32-byte `secret` with `crypto.ge
   "caps": {
     "lifetime_items": 10000,
     "daily_items": 3000,
-    "waiting_items": 5000,
+    "waiting_items": 1000,
     "account_waiting_items": 2000,
     "items_per_request": 100,
     "item_ciphertext_bytes": 8192
@@ -2222,15 +2222,15 @@ The 403 cases are deliberately indistinguishable (same status, body and code pat
 |---|---|---|---|
 | `lifetime` | grant | 10,000 items | never |
 | `daily` | grant | 3,000 items per UTC day | UTC midnight |
-| `waiting` | grant | 5,000 unacked items | ack or revoke |
+| `waiting` | grant | 1,000 unacked items | ack or revoke |
 | `account_waiting` | account (all grants, all apps) | 2,000 unacked items | ack or revoke of any of the account's grants |
 
-With 8 KiB items, `account_waiting` bounds an account's waiting inbox at about 16 MB of D1. While `account_waiting` is below `waiting`, it is the binding waiting limit for every grant.
+With 8 KiB items, `account_waiting` bounds an account's waiting inbox at about 16 MB of D1. The per-grant `waiting` cap is half of it, so a single agent can't fill the account's inbox and lock out the account's other agents; reaching the account cap takes at least two grants.
 
 A request is all-or-nothing: if its new items don't all fit, none are stored and the 429 reports which cap failed (checked in the order lifetime, daily, waiting, account_waiting) and the current `remaining`. An agent that wants partial progress resubmits fewer items.
 
 **Atomic caps.** A submission runs as one D1 transaction:
-1. A conditional `UPDATE agent_grants` reserves `n` (new, non-duplicate items) only if the grant is not revoked or expired and `items_used + n ≤ 10000`, `today's count + n ≤ 3000`, `grant waiting + n ≤ 5000` and `account waiting + n ≤ 2000` (a count over every `agent_inbox` row with the grant's DLK), and stamps a fresh `reserve_token`.
+1. A conditional `UPDATE agent_grants` reserves `n` (new, non-duplicate items) only if the grant is not revoked or expired and `items_used + n ≤ 10000`, `today's count + n ≤ 3000`, `grant waiting + n ≤ 1000` and `account waiting + n ≤ 2000` (a count over every `agent_inbox` row with the grant's DLK), and stamps a fresh `reserve_token`.
 2. Each `INSERT OR IGNORE` into `agent_inbox` selects from `agent_grants WHERE reserve_token = <token>`, so nothing is inserted if the reservation matched no row.
 
 D1 serializes write transactions, so two grants of the same account submitting at once cannot both see room for the last slot. If a concurrent request lands one of the same `item_id`s first, the unused reservation is released afterwards. Races can therefore only under-use a cap, never exceed it. A per-isolate 5-second grant cache speeds up authentication only; revocation and expiry are always re-checked inside the transaction.
