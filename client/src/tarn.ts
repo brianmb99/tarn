@@ -102,6 +102,13 @@ import {
   addIssuedInvite,
   removeIssuedInvite,
   normalizeRecipientMetadata,
+  AGENT_GRANTS_CONTENT_ID,
+  emptyAgentGrantsRecord,
+  addAgentGrant,
+  removeAgentGrant,
+  findAgentGrant,
+  type AgentGrantEntry,
+  type AgentGrantsRecord,
 } from './sharing.js';
 import { assertKnownOpts } from './opts.js';
 import {
@@ -579,6 +586,10 @@ export class TarnClient {
   // the API (bypasses this cache) so an invite created on a different
   // device is recognized.
   #issuedInvitesState: PendingState | null = null;
+
+  // Agent grants record (Section 11, slim v1). Encrypted `tarn-agent-grants-v1`
+  // record holding inbox keypairs for each grant. Lazy-loaded and cached.
+  #agentGrantsState: PendingState | null = null;
 
   // Recently-written content keys, keyed by Arweave txid. Populated by
   // createEntry / updateEntry / batchCreate so a subsequent share() call
@@ -1141,6 +1152,7 @@ export class TarnClient {
       this.#publishedTxidsByConnection.clear();
       this.#mutedConnectionsState = null;
       this.#issuedInvitesState = null;
+      this.#agentGrantsState = null;
     }
     this.#jwt = null; // force re-auth under the new credentials
     await this.#authenticate({ interactive: true });
@@ -1665,6 +1677,7 @@ export class TarnClient {
       this.#publishedTxidsByConnection.clear();
       this.#mutedConnectionsState = null;
       this.#issuedInvitesState = null;
+      this.#agentGrantsState = null;
     }
 
     await this.#authenticate({ interactive: true });
@@ -3530,6 +3543,7 @@ export class TarnClient {
     this.#outboundStateCache.clear();
     this.#publishedTxidsByConnection.clear();
     this.#mutedConnectionsState = null;
+    this.#agentGrantsState = null;
     this.#issuedInvitesState = null;
   }
 
@@ -3608,9 +3622,11 @@ export class TarnClient {
    * @param {Array<Object>} items - Array of JSON-serializable payloads
    * @param {Tag[][]} [extraTagsPerItem] - Optional per-item tag arrays. If
    *   provided, length must equal items.length.
+   * @param {object} [opts] - Optional { idempotencyKey }. If provided, uses
+   *   the caller's key instead of generating one.
    * @returns {Promise<Array<{txid: string, shareKey: string|null}>>}
    */
-  async batchCreate(type: string, items: any[], extraTagsPerItem?: Tag[][]): Promise<any> {
+  async batchCreate(type: string, items: any[], extraTagsPerItem?: Tag[][], opts?: { idempotencyKey?: string }): Promise<any> {
     await this.#requireAuth();
 
     if (!Array.isArray(items) || items.length === 0) {
@@ -3652,7 +3668,8 @@ export class TarnClient {
 
     // Batch idempotency: one key for the whole batch. Server stores the full
     // list of txids against it; retry returns the same list (#8).
-    const idempotencyKey = generateIdempotencyKey();
+    // Use caller-provided key if present (slim v1), otherwise generate one.
+    const idempotencyKey = opts?.idempotencyKey ?? generateIdempotencyKey();
     const res = await this.#fetchBatch(entries, idempotencyKey);
 
     if (res.status !== 200) {
@@ -7286,6 +7303,25 @@ export class TarnClient {
   }
 
   /**
+   * Load the agent-grants record (Section 11, slim v1). Cached across calls.
+   */
+  async #loadAgentGrantsRecord(): Promise<any> {
+    if (this.#agentGrantsState) return this.#agentGrantsState;
+    const entry = await this.#findShareStateEntry(AGENT_GRANTS_CONTENT_ID);
+    const state = entry
+      ? { record: entry.data, txid: entry.txid }
+      : { record: emptyAgentGrantsRecord(this.#appId), txid: null };
+    this.#agentGrantsState = state;
+    return state;
+  }
+
+  async #saveAgentGrantsRecord(state: any, newRecord: any): Promise<any> {
+    const written = await this.#writeShareStateEntry(AGENT_GRANTS_CONTENT_ID, state, newRecord);
+    this.#agentGrantsState = { record: written.record, txid: written.txid };
+    return written;
+  }
+
+  /**
    * Find the latest (resolved) `tarn-share-state` entry for a given
    * content_id. Returns `{ txid, data }` or null if no entry exists yet.
    *
@@ -7959,6 +7995,238 @@ export class TarnClient {
       try { body = await res.json(); } catch {}
       throw new Error(`revokeOtherSessions failed: ${body?.error || res.status}`);
     }
+  }
+
+  // ============ AGENT GRANTS (Section 11, slim v1) ============
+
+  /**
+   * Create an agent grant. Generates a fresh X25519 inbox keypair, calls
+   * the API to create the server-side grant, stores the keypair in the
+   * encrypted agent-grants record, and returns the agent key string to
+   * hand to the agent.
+   *
+   * Agent key format: `tarnak1_<grant_id>_<secret>_<inbox_pub>`
+   * All parts are base64url-encoded.
+   */
+  async createAgentGrant(opts?: { expiresAt?: number }): Promise<{ grant_id: string; agent_key: string; created_at: number; expires_at: number | null }> {
+    await this.#requireAuth();
+
+    // Generate X25519 inbox keypair
+    const inboxPriv = x25519.utils.randomPrivateKey();
+    const inboxPub = x25519.getPublicKey(inboxPriv);
+    const inboxPrivB64 = bytesToBase64Url(inboxPriv);
+    const inboxPubB64 = bytesToBase64Url(inboxPub);
+
+    // Call API to create grant
+    const payload: any = {};
+    if (opts?.expiresAt) payload.expires_at = opts.expiresAt;
+
+    const res = await this.#fetch('/api/v1/agent-grants', {
+      method: 'POST',
+      auth: true,
+      body: JSON.stringify(payload),
+      headers: { 'Content-Type': 'application/json' },
+    });
+
+    if (res.status !== 201) {
+      throw new Error(`createAgentGrant failed: ${res.json?.error || res.status}`);
+    }
+
+    const { grant_id, secret, created_at, expires_at } = res.json;
+
+    // Store in encrypted record
+    try {
+      const state = await this.#loadAgentGrantsRecord();
+      const updated = addAgentGrant(state.record, {
+        grant_id,
+        inbox_priv: inboxPrivB64,
+        inbox_pub: inboxPubB64,
+        created_at,
+        expires_at,
+      });
+      await this.#saveAgentGrantsRecord(state, updated);
+    } catch (err: any) {
+      console.warn(`[TarnClient] createAgentGrant: local record update failed: ${err.message}`);
+    }
+
+    // Build agent key string: tarnak1_<grant_id>_<secret>_<inbox_pub>
+    const agentKey = `tarnak1_${grant_id}_${secret}_${inboxPubB64}`;
+
+    return { grant_id, agent_key: agentKey, created_at, expires_at };
+  }
+
+  /**
+   * Revoke an agent grant. Calls the API to revoke server-side (which also
+   * deletes waiting inbox items) and removes the grant from the local
+   * encrypted record.
+   */
+  async revokeAgentGrant(grantId: string): Promise<void> {
+    await this.#requireAuth();
+    if (typeof grantId !== 'string' || grantId.length === 0) {
+      throw new Error('revokeAgentGrant(): grantId is required');
+    }
+
+    // Call API to revoke
+    const res = await this.#fetch(`/api/v1/agent-grants/${encodeURIComponent(grantId)}`, {
+      method: 'DELETE',
+      auth: true,
+    });
+
+    if (res.status !== 200 && res.status !== 404) {
+      throw new Error(`revokeAgentGrant failed: ${res.json?.error || res.status}`);
+    }
+
+    // Remove from local record
+    try {
+      const state = await this.#loadAgentGrantsRecord();
+      const updated = removeAgentGrant(state.record, grantId);
+      await this.#saveAgentGrantsRecord(state, updated);
+    } catch (err: any) {
+      console.warn(`[TarnClient] revokeAgentGrant: local record update failed: ${err.message}`);
+    }
+  }
+
+  /**
+   * Fetch pending agent inbox items. Optionally filter by grant_id.
+   * Returns sealed items with { grant_id, item_id, enc, ct, received_at }.
+   */
+  async fetchPendingItems(grantId?: string): Promise<Array<{ grant_id: string; item_id: string; plaintext: any; received_at: number }>> {
+    await this.#requireAuth();
+
+    const url = grantId
+      ? `/api/v1/agent-inbox?grant_id=${encodeURIComponent(grantId)}`
+      : '/api/v1/agent-inbox';
+
+    const res = await this.#fetch(url, { method: 'GET', auth: true });
+
+    if (res.status !== 200) {
+      throw new Error(`fetchPendingItems failed: ${res.json?.error || res.status}`);
+    }
+
+    const { items } = res.json;
+    if (!Array.isArray(items)) return [];
+
+    // Load local grants record to get inbox private keys
+    const state = await this.#loadAgentGrantsRecord();
+
+    const decrypted: Array<{ grant_id: string; item_id: string; plaintext: any; received_at: number }> = [];
+
+    for (const item of items) {
+      const grant = findAgentGrant(state.record, item.grant_id);
+      if (!grant) {
+        console.warn(`[TarnClient] fetchPendingItems: no local grant for ${item.grant_id}`);
+        continue;
+      }
+
+      try {
+        // Import HPKE helpers from agent-seal
+        const { openAgentItem, buildAgentItemAAD } = await import('./agent-seal.js');
+        const inboxPriv = base64UrlToBytes(grant.inbox_priv);
+        const aad = buildAgentItemAAD(this.#appId, item.grant_id, item.item_id);
+        const plaintext = await openAgentItem(item.enc, item.ct, inboxPriv, 'tarn-agent-inbox-v1', aad);
+        const decoded = JSON.parse(TEXT_DECODER.decode(plaintext));
+
+        decrypted.push({
+          grant_id: item.grant_id,
+          item_id: item.item_id,
+          plaintext: decoded,
+          received_at: item.received_at,
+        });
+      } catch (err: any) {
+        console.warn(`[TarnClient] fetchPendingItems: failed to decrypt item ${item.item_id}: ${err.message}`);
+      }
+    }
+
+    return decrypted;
+  }
+
+  /**
+   * Acknowledge (delete) processed inbox items.
+   * Returns the count of items actually deleted.
+   */
+  async ackItems(items: Array<{ grant_id: string; item_id: string }>): Promise<number> {
+    await this.#requireAuth();
+    if (!Array.isArray(items) || items.length === 0) {
+      throw new Error('ackItems(): items array required');
+    }
+
+    const res = await this.#fetch('/api/v1/agent-inbox/ack', {
+      method: 'POST',
+      auth: true,
+      body: JSON.stringify({ items }),
+      headers: { 'Content-Type': 'application/json' },
+    });
+
+    if (res.status !== 200) {
+      throw new Error(`ackItems failed: ${res.json?.error || res.status}`);
+    }
+
+    return res.json?.deleted || 0;
+  }
+
+  /**
+   * Bulk-delete up to 25 entries. Each item specifies a txid to tombstone
+   * and optional extra tags. Uses Op=tombstone in the batch endpoint.
+   */
+  async batchDelete(type: string, items: Array<{ txid: string; extraTags?: Array<{ name: string; value: string }> }>, opts?: { idempotencyKey?: string }): Promise<Array<{ txid: string }>> {
+    await this.#requireAuth();
+    if (!Array.isArray(items) || items.length === 0) {
+      throw new Error('batchDelete(): items array required');
+    }
+    if (items.length > 25) {
+      throw new Error(`batchDelete(): max 25 items per batch (got ${items.length})`);
+    }
+
+    // Build batch entries with Op=tombstone
+    const entries = [];
+    for (const item of items) {
+      // Load the target entry to get its blob for the tombstone
+      const target = await this.#getEntryByTxid(item.txid);
+      if (!target) {
+        console.warn(`[TarnClient] batchDelete: target ${item.txid} not found, skipping`);
+        continue;
+      }
+
+      // Build tombstone tags
+      const tags = [
+        { name: 'App', value: this.#appId },
+        { name: 'Type', value: type },
+        { name: 'Lk', value: this.#dataLookupKey },
+        { name: 'Op', value: 'tombstone' },
+        { name: 'Ref', value: item.txid },
+        ...(item.extraTags || []),
+      ];
+
+      // Tombstone payload is minimal (just the tags)
+      const tombstoneData = new Uint8Array(1); // Minimal payload
+      entries.push({
+        data: bytesToBase64(tombstoneData),
+        tags,
+      });
+    }
+
+    if (entries.length === 0) {
+      return []; // No valid targets
+    }
+
+    const payload: any = { entries };
+    const headers: any = { 'Content-Type': 'application/json' };
+    if (opts?.idempotencyKey) {
+      headers['X-Idempotency-Key'] = opts.idempotencyKey;
+    }
+
+    const res = await this.#fetch('/api/v1/entries/batch', {
+      method: 'POST',
+      auth: true,
+      body: JSON.stringify(payload),
+      headers,
+    });
+
+    if (res.status !== 200) {
+      throw new Error(`batchDelete failed: ${res.json?.error || res.status}`);
+    }
+
+    return res.json?.entries?.map((e: any) => ({ txid: e.txid })) || [];
   }
 
   // ============ ACCESSORS ============
