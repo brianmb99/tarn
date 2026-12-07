@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Tarn — Permanent, Encrypted, User-Owned Data on Arweave</title>
+  <meta name="description" content="Tarn is an app-agnostic platform for storing encrypted, user-owned data permanently on Arweave. Zero-knowledge encryption, client-side keys, and data that outlives any app.">
+  <meta property="og:title" content="Tarn — Permanent, Encrypted, User-Owned Data">
+  <meta property="og:description" content="App-agnostic platform for storing encrypted, user-owned data permanently on Arweave.">
+  <meta property="og:type" content="website">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <style>
+    :root {
+      --bg: #ffffff;
+      --text: #1a1a1a;
+      --text-secondary: #666666;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --border: #e5e7eb;
+      --code-bg: #f3f4f6;
+      --max-width: 800px;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f0f0f;
+        --text: #e5e5e5;
+        --text-secondary: #a3a3a3;
+        --accent: #60a5fa;
+        --accent-hover: #93c5fd;
+        --border: #262626;
+        --code-bg: #1a1a1a;
+      }
+    }
+
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      line-height: 1.6;
+      color: var(--text);
+      background: var(--bg);
+      padding: 2rem 1rem;
+    }
+
+    main {
+      max-width: var(--max-width);
+      margin: 0 auto;
+    }
+
+    header {
+      text-align: center;
+      margin-bottom: 4rem;
+      padding-bottom: 2rem;
+      border-bottom: 1px solid var(--border);
+    }
+
+    h1 {
+      font-size: 2.5rem;
+      font-weight: 700;
+      margin-bottom: 1rem;
+      letter-spacing: -0.02em;
+    }
+
+    h2 {
+      font-size: 1.75rem;
+      font-weight: 600;
+      margin: 3rem 0 1rem;
+      letter-spacing: -0.01em;
+    }
+
+    h3 {
+      font-size: 1.25rem;
+      font-weight: 600;
+      margin: 2rem 0 0.75rem;
+    }
+
+    p {
+      margin-bottom: 1rem;
+      color: var(--text-secondary);
+    }
+
+    .tagline {
+      font-size: 1.25rem;
+      color: var(--text-secondary);
+      max-width: 600px;
+      margin: 0 auto;
+    }
+
+    ul {
+      list-style: none;
+      margin: 1rem 0;
+    }
+
+    ul li {
+      padding: 0.5rem 0;
+      padding-left: 1.5rem;
+      position: relative;
+      color: var(--text-secondary);
+    }
+
+    ul li::before {
+      content: "→";
+      position: absolute;
+      left: 0;
+      color: var(--accent);
+    }
+
+    a {
+      color: var(--accent);
+      text-decoration: none;
+      transition: color 0.2s;
+    }
+
+    a:hover {
+      color: var(--accent-hover);
+      text-decoration: underline;
+    }
+
+    code {
+      background: var(--code-bg);
+      padding: 0.2rem 0.4rem;
+      border-radius: 3px;
+      font-size: 0.9em;
+      font-family: "SF Mono", Monaco, Consolas, monospace;
+    }
+
+    .card {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 1.5rem;
+      margin: 1.5rem 0;
+      background: var(--bg);
+    }
+
+    .card h3 {
+      margin-top: 0;
+      color: var(--text);
+    }
+
+    .card p {
+      margin-bottom: 0.5rem;
+    }
+
+    .card p:last-child {
+      margin-bottom: 0;
+    }
+
+    footer {
+      margin-top: 4rem;
+      padding-top: 2rem;
+      border-top: 1px solid var(--border);
+      text-align: center;
+      color: var(--text-secondary);
+      font-size: 0.9rem;
+    }
+
+    .links {
+      display: flex;
+      justify-content: center;
+      gap: 2rem;
+      margin-top: 1rem;
+      flex-wrap: wrap;
+    }
+
+    @media (max-width: 600px) {
+      body {
+        padding: 1rem 0.75rem;
+      }
+
+      h1 {
+        font-size: 2rem;
+      }
+
+      h2 {
+        font-size: 1.5rem;
+      }
+
+      .tagline {
+        font-size: 1.1rem;
+      }
+
+      .links {
+        flex-direction: column;
+        gap: 0.5rem;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Tarn</h1>
+      <p class="tagline">Permanent, encrypted, user-owned data on Arweave</p>
+    </header>
+
+    <section id="what">
+      <h2>What is Tarn?</h2>
+      <p>Tarn is an app-agnostic platform for storing encrypted, user-owned data permanently on Arweave. It's not an application — it's infrastructure that any app can build on.</p>
+      <ul>
+        <li><strong>Permanent:</strong> Data stored on Arweave is immutable and preserved indefinitely</li>
+        <li><strong>End-to-end encrypted:</strong> Client-side AES-256-GCM encryption — the server never sees plaintext</li>
+        <li><strong>User-owned:</strong> Keys are derived from user credentials via PBKDF2 and held exclusively by the user</li>
+        <li><strong>Zero-knowledge:</strong> Authentication uses ECDSA P-256 challenge-response signing — no secrets are transmitted or stored by the API</li>
+      </ul>
+    </section>
+
+    <section id="how">
+      <h2>How it works</h2>
+      
+      <div class="card">
+        <h3>Client-side encryption</h3>
+        <p>All data is encrypted in the browser before transmission. The server receives only opaque encrypted blobs and can never decrypt them.</p>
+      </div>
+
+      <div class="card">
+        <h3>Keys held by the user</h3>
+        <p>Encryption and signing keys are derived from user credentials (email and password, or passkey in future versions) using PBKDF2 with 600,000 iterations. Keys never leave the client.</p>
+      </div>
+
+      <div class="card">
+        <h3>Permanent storage on Arweave</h3>
+        <p>Encrypted data is written to Arweave, a permanent, immutable data storage network. Once written, data persists indefinitely without ongoing fees.</p>
+      </div>
+
+      <div class="card">
+        <h3>Rebuildable API layer</h3>
+        <p>The Tarn API (Cloudflare Workers + D1) provides indexing and caching over Arweave. If the cache is destroyed, it can be fully rebuilt from Arweave — no data loss, no user action required.</p>
+      </div>
+    </section>
+
+    <section id="for">
+      <h2>Who it's for</h2>
+      <p>Tarn is for app developers who want their users to truly own their data.</p>
+      <ul>
+        <li>Users control their encryption keys and can access their data directly from Arweave, independent of any API</li>
+        <li>Data outlives the app — even if the app shuts down, user data remains accessible</li>
+        <li>No vendor lock-in — users can build their own tools to read their encrypted data from Arweave</li>
+        <li>Zero-knowledge architecture means the platform operator never has access to user data</li>
+      </ul>
+    </section>
+
+    <section id="built-with-tarn">
+      <h2>Built with Tarn</h2>
+      <div class="card">
+        <h3><a href="https://github.com/brianmb99/bookish">Bookish</a></h3>
+        <p>An encrypted personal book-tracking app. Track your reading history, ratings, and notes — permanently stored and fully owned by you.</p>
+        <p>Bookish is the first application built on Tarn, demonstrating how consumer apps can offer true data ownership without compromising user experience.</p>
+      </div>
+    </section>
+
+    <section id="resources">
+      <h2>Resources</h2>
+      <ul>
+        <li><a href="https://github.com/brianmb99/tarn">GitHub Repository</a> — API source code, protocol documentation, and tests</li>
+        <li><a href="https://github.com/brianmb99/tarn/blob/main/docs/TARN_PROTOCOL.md">Protocol Specification</a> — Complete technical specification: key hierarchy, authentication flows, encryption, and Arweave tagging scheme</li>
+        <li><a href="https://github.com/brianmb99/tarn/tree/main/api">API Documentation</a> — Cloudflare Worker API source and implementation details</li>
+        <li><a href="https://github.com/brianmb99/tarn/tree/main/client">Client SDK</a> — JavaScript client library (not yet implemented)</li>
+      </ul>
+    </section>
+
+    <footer>
+      <p>Tarn is infrastructure for permanent, user-owned data.</p>
+      <div class="links">
+        <a href="https://github.com/brianmb99/tarn">GitHub</a>
+        <a href="https://github.com/brianmb99/tarn/blob/main/docs/TARN_PROTOCOL.md">Protocol Docs</a>
+        <a href="https://arweave.org">Arweave</a>
+      </div>
+    </footer>
+  </main>
+</body>
+</html>
