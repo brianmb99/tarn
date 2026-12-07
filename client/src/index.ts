@@ -71,3 +71,11 @@ export type {
 // Serialized-size cap on `CreateInviteOpts.recipient_metadata` — exported so
 // apps can pre-validate before calling `tarn.connections.createInvite()`.
 export { MAX_RECIPIENT_METADATA_BYTES } from './sharing.js';
+
+// Agent write access primitives (Section 11, slim v1). Exported standalone
+// so agent CLIs can seal inbox items without pulling in the full SDK.
+export {
+  sealAgentItem,
+  openAgentItem,
+  buildAgentItemAAD,
+} from './agent-seal.js';
