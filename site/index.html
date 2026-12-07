@@ -46,19 +46,70 @@
       line-height: 1.6;
       color: var(--text);
       background: var(--bg);
-      padding: 2rem 1rem;
+      padding: 0;
+    }
+
+    .hero {
+      position: relative;
+      min-height: 70vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      background: linear-gradient(180deg, #50616F 0%, #8CA0B0 100%);
+    }
+
+    .hero::before {
+      content: '';
+      position: absolute;
+      inset: 0;
+      background-image: url('assets/hero.jpg');
+      background-size: cover;
+      background-position: center 40%;
+      background-repeat: no-repeat;
+      z-index: 0;
+    }
+
+    .hero::after {
+      content: '';
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(180deg, 
+        rgba(0, 0, 0, 0.3) 0%, 
+        rgba(0, 0, 0, 0.5) 100%
+      );
+      z-index: 1;
+    }
+
+    .hero-content {
+      position: relative;
+      z-index: 2;
+      text-align: center;
+      color: #ffffff;
+      padding: 3rem 1rem;
+      max-width: 900px;
+    }
+
+    .hero h1 {
+      font-size: 4rem;
+      font-weight: 700;
+      margin-bottom: 1rem;
+      letter-spacing: -0.02em;
+      text-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
+    }
+
+    .hero .tagline {
+      font-size: 1.5rem;
+      color: rgba(255, 255, 255, 0.95);
+      text-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
+      max-width: 700px;
+      margin: 0 auto;
     }
 
     main {
       max-width: var(--max-width);
       margin: 0 auto;
-    }
-
-    header {
-      text-align: center;
-      margin-bottom: 4rem;
-      padding-bottom: 2rem;
-      border-bottom: 1px solid var(--border);
+      padding: 3rem 1rem;
     }
 
     h1 {
@@ -169,9 +220,35 @@
       flex-wrap: wrap;
     }
 
+    @media (max-width: 768px) {
+      .hero {
+        min-height: 60vh;
+      }
+
+      .hero h1 {
+        font-size: 2.5rem;
+      }
+
+      .hero .tagline {
+        font-size: 1.25rem;
+      }
+
+      .hero-content {
+        padding: 2rem 1rem;
+      }
+    }
+
     @media (max-width: 600px) {
-      body {
-        padding: 1rem 0.75rem;
+      .hero {
+        min-height: 50vh;
+      }
+
+      .hero h1 {
+        font-size: 2rem;
+      }
+
+      .hero .tagline {
+        font-size: 1.1rem;
       }
 
       h1 {
@@ -182,24 +259,28 @@
         font-size: 1.5rem;
       }
 
-      .tagline {
-        font-size: 1.1rem;
-      }
-
       .links {
         flex-direction: column;
         gap: 0.5rem;
       }
     }
+
+    @media (min-width: 1200px) {
+      .hero::before {
+        background-position: center 35%;
+      }
+    }
   </style>
 </head>
 <body>
-  <main>
-    <header>
+  <header class="hero">
+    <div class="hero-content">
       <h1>Tarn</h1>
       <p class="tagline">Permanent, encrypted, user-owned data on Arweave</p>
-    </header>
+    </div>
+  </header>
 
+  <main>
     <section id="what">
       <h2>What is Tarn?</h2>
       <p>Tarn is an app-agnostic platform for storing encrypted, user-owned data permanently on Arweave. It's not an application — it's infrastructure that any app can build on.</p>
@@ -264,8 +345,9 @@
         <li><a href="https://github.com/brianmb99/tarn/tree/main/client">Client SDK</a> — JavaScript client library (not yet implemented)</li>
       </ul>
     </section>
+  </main>
 
-    <footer>
+  <footer>
       <p>Tarn is infrastructure for permanent, user-owned data.</p>
       <div class="links">
         <a href="https://github.com/brianmb99/tarn">GitHub</a>
@@ -273,6 +355,5 @@
         <a href="https://arweave.org">Arweave</a>
       </div>
     </footer>
-  </main>
 </body>
 </html>
