@@ -64,6 +64,10 @@
       position: absolute;
       inset: 0;
       background-image: url('assets/hero.jpg');
+      background-image: image-set(
+        url('assets/hero-1200.jpg') 1x,
+        url('assets/hero.jpg') 2x
+      );
       background-size: cover;
       background-position: center 40%;
       background-repeat: no-repeat;
@@ -221,6 +225,10 @@
     }
 
     @media (max-width: 768px) {
+      .hero::before {
+        background-image: url('assets/hero-1200.jpg');
+      }
+
       .hero {
         min-height: 60vh;
       }
@@ -262,6 +270,12 @@
       .links {
         flex-direction: column;
         gap: 0.5rem;
+      }
+    }
+
+    @media (min-width: 769px) {
+      .hero::before {
+        background-image: url('assets/hero.jpg');
       }
     }
 
