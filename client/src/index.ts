@@ -78,7 +78,8 @@ export { MAX_RECIPIENT_METADATA_BYTES } from './sharing.js';
 export {
   AGENT_KEY_PREFIX,
   AGENT_INBOX_HPKE_INFO,
-  MAX_AGENT_ITEM_BYTES,
+  MAX_AGENT_CIPHERTEXT_BYTES,
+  MAX_AGENT_PLAINTEXT_BYTES,
   MAX_AGENT_ITEMS_PER_REQUEST,
   AgentKeyError,
   AgentSubmitError,
@@ -89,8 +90,14 @@ export {
   sealAgentItem,
   openAgentItem,
   submitAgentItems,
+  getAgentKeyStatus,
 } from './agent-seal.js';
-export type { AgentKey, SealedAgentItem, AgentSubmitResult } from './agent-seal.js';
+export type {
+  AgentKey,
+  SealedAgentItem,
+  AgentSubmitResult,
+  AgentRemaining,
+} from './agent-seal.js';
 export type {
   CreatedAgentGrant,
   AgentGrantInfo,

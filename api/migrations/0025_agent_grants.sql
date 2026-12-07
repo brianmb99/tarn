@@ -35,8 +35,8 @@ CREATE TABLE IF NOT EXISTS agent_inbox (
   dlk          TEXT NOT NULL,
   app          TEXT NOT NULL,
   item_id      TEXT NOT NULL,
-  enc          TEXT NOT NULL,                      -- base64url HPKE enc (32 bytes)
-  ct           TEXT NOT NULL,                      -- base64url HPKE ciphertext
+  enc          BLOB NOT NULL,                      -- HPKE enc (32 bytes)
+  ct           BLOB NOT NULL,                      -- HPKE ciphertext, <= 8192 bytes
   received_at  INTEGER NOT NULL,
   UNIQUE (grant_id, item_id)
 );

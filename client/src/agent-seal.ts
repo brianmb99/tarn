@@ -27,7 +27,10 @@ import {
 
 export const AGENT_KEY_PREFIX = 'tarnak1.';
 export const AGENT_INBOX_HPKE_INFO = 'tarn-agent-inbox-v1';
-export const MAX_AGENT_ITEM_BYTES = 16 * 1024;
+/** Server limit on an item's stored ciphertext (`ct`, AEAD tag included). */
+export const MAX_AGENT_CIPHERTEXT_BYTES = 8 * 1024;
+/** Largest plaintext that seals within MAX_AGENT_CIPHERTEXT_BYTES. */
+export const MAX_AGENT_PLAINTEXT_BYTES = MAX_AGENT_CIPHERTEXT_BYTES - 16;
 export const MAX_AGENT_ITEMS_PER_REQUEST = 100;
 
 const GRANT_ID_BYTES = 16;
@@ -201,8 +204,8 @@ export async function sealAgentItem(
   assertItemId(itemId);
   const pt = typeof plaintext === 'string' ? TEXT_ENCODER.encode(plaintext) : plaintext;
   if (!(pt instanceof Uint8Array)) throw new Error('plaintext must be a Uint8Array or string');
-  if (pt.length > MAX_AGENT_ITEM_BYTES) {
-    throw new Error(`plaintext exceeds ${MAX_AGENT_ITEM_BYTES} bytes`);
+  if (pt.length > MAX_AGENT_PLAINTEXT_BYTES) {
+    throw new Error(`plaintext exceeds ${MAX_AGENT_PLAINTEXT_BYTES} bytes`);
   }
   const recipientPublicKey = await suite.kem.deserializePublicKey(key.inboxPublicKey);
   const { ct, enc } = await suite.seal(
@@ -245,10 +248,21 @@ export async function openAgentItem(opts: {
 
 // ============ SUBMIT ============
 
+/**
+ * Remaining capacity. `lifetime`, `daily` and `waiting` belong to the grant;
+ * `account_waiting` is shared by every grant on the account.
+ */
+export type AgentRemaining = {
+  lifetime: number;
+  daily: number;
+  waiting: number;
+  account_waiting: number;
+};
+
 export type AgentSubmitResult = {
   accepted: number;
   duplicate: number;
-  remaining: { lifetime: number; daily: number; waiting: number } | null;
+  remaining: AgentRemaining | null;
 };
 
 export class AgentSubmitError extends Error {
@@ -265,7 +279,11 @@ export class AgentSubmitError extends Error {
   }
 }
 
-/** POST sealed items to `${apiBase}/api/v1/agent-inbox/<grant_id>/items`. */
+/**
+ * POST sealed items to `${apiBase}/api/v1/agent-inbox/<grant_id>/items`.
+ * An empty `items` is the status check: it writes nothing and consumes no
+ * caps (see getAgentKeyStatus).
+ */
 export async function submitAgentItems(opts: {
   apiBase: string;
   agentKey: string | AgentKey;
@@ -273,9 +291,8 @@ export async function submitAgentItems(opts: {
   fetch?: typeof fetch;
 }): Promise<AgentSubmitResult> {
   const key = typeof opts.agentKey === 'string' ? parseAgentKey(opts.agentKey) : opts.agentKey;
-  if (!Array.isArray(opts.items) || opts.items.length === 0
-      || opts.items.length > MAX_AGENT_ITEMS_PER_REQUEST) {
-    throw new Error(`items must contain 1-${MAX_AGENT_ITEMS_PER_REQUEST} sealed items`);
+  if (!Array.isArray(opts.items) || opts.items.length > MAX_AGENT_ITEMS_PER_REQUEST) {
+    throw new Error(`items must contain 0-${MAX_AGENT_ITEMS_PER_REQUEST} sealed items`);
   }
   const doFetch = opts.fetch ?? fetch;
   const res = await doFetch(
@@ -290,4 +307,19 @@ export async function submitAgentItems(opts: {
   try { body = await res.json(); } catch { /* non-JSON error body */ }
   if (res.status !== 200) throw new AgentSubmitError(res.status, body);
   return body as AgentSubmitResult;
+}
+
+/**
+ * Check that an agent key is live and read its remaining capacity, without
+ * writing anything. Throws AgentSubmitError (403) for a wrong, revoked or
+ * expired key.
+ */
+export async function getAgentKeyStatus(opts: {
+  apiBase: string;
+  agentKey: string | AgentKey;
+  fetch?: typeof fetch;
+}): Promise<AgentRemaining> {
+  const res = await submitAgentItems({ ...opts, items: [] });
+  if (!res.remaining) throw new AgentSubmitError(200, res);
+  return res.remaining;
 }

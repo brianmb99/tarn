@@ -28,12 +28,14 @@ import {
   parseAgentKey,
   sealAgentItem,
   submitAgentItems,
+  getAgentKeyStatus,
 } from '../../client/src/agent-seal.js';
 
 const JWT_SECRET = btoa('agent-grants-unit-test-secret-0123456789abcdef');
 const APP = 'bookish';
 const DLK_A = 'a'.repeat(64);
 const DLK_B = 'b'.repeat(64);
+const FULL = { lifetime: 10000, daily: 3000, waiting: 5000, account_waiting: 2000 };
 const BASE = 'http://localhost';
 
 let env;
@@ -131,7 +133,7 @@ function seedWaiting(grantId, dlk, n, app = APP) {
   env.DB.sql(
     `WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < ?)
      INSERT INTO agent_inbox (grant_id, dlk, app, item_id, enc, ct, received_at)
-     SELECT ?, ?, ?, 'seed-' || x, 'e', 'c', 0 FROM c`,
+     SELECT ?, ?, ?, 'seed-' || x, zeroblob(32), zeroblob(16), 0 FROM c`,
     n, grantId, dlk, app,
   );
 }
@@ -142,6 +144,10 @@ function grantRow(grantId) {
 
 function waitingCount(grantId) {
   return env.DB.sql('SELECT COUNT(*) AS n FROM agent_inbox WHERE grant_id = ?', grantId)[0].n;
+}
+
+function accountWaiting(dlk) {
+  return env.DB.sql('SELECT COUNT(*) AS n FROM agent_inbox WHERE dlk = ?', dlk)[0].n;
 }
 
 function randomB64u(n) {
@@ -283,12 +289,12 @@ describe('HPKE seal/open and AAD binding', () => {
     await assert.rejects(open({ enc: other.enc, ct: other.ct }), 'item Y ciphertext under item X');
   });
 
-  it('enforces the 16 KiB plaintext limit when sealing', async () => {
+  it('enforces the 8 KiB ciphertext limit when sealing (8176 bytes of plaintext)', async () => {
     const kp = await generateInboxKeyPair();
     const key = { grantId: randomB64u(16), secret: randomB64u(32), inboxPublicKey: kp.publicKey, app: APP };
-    const ok = await sealAgentItem(key, 'max', new Uint8Array(16384));
-    assert.equal(base64UrlToBytesStrict(ok.ct).length, 16384 + 16);
-    await assert.rejects(sealAgentItem(key, 'over', new Uint8Array(16385)), /exceeds 16384/);
+    const ok = await sealAgentItem(key, 'max', new Uint8Array(8176));
+    assert.equal(base64UrlToBytesStrict(ok.ct).length, 8192);
+    await assert.rejects(sealAgentItem(key, 'over', new Uint8Array(8177)), /exceeds 8176/);
     await assert.rejects(sealAgentItem(key, 'bad id!', 'x'), /itemId/);
   });
 });
@@ -305,7 +311,7 @@ describe('POST /api/v1/agent-grants', () => {
       assert.equal(g.created.app, APP);
       assert.deepEqual(g.created.caps, {
         lifetime_items: 10000, daily_items: 3000, waiting_items: 5000,
-        items_per_request: 100, item_plaintext_bytes: 16384,
+        account_waiting_items: 2000, items_per_request: 100, item_ciphertext_bytes: 8192,
       });
     }
     assert.notEqual(g1.secret, g2.secret);
@@ -393,7 +399,8 @@ describe('agent round trip', () => {
     const items = await sealMany(g.agentKey, ['note-1', 'note-2'], (id) => `{"text":"hello from ${id}"}`);
     const sub = await submitAgentItems({ apiBase: BASE, agentKey: g.agentKey, items, fetch: agentFetch() });
     assert.deepEqual(sub, {
-      accepted: 2, duplicate: 0, remaining: { lifetime: 9998, daily: 2998, waiting: 4998 },
+      accepted: 2, duplicate: 0,
+      remaining: { lifetime: 9998, daily: 2998, waiting: 4998, account_waiting: 1998 },
     });
 
     const page = await call('GET', '/api/v1/agent-inbox', { jwt: g.jwt });
@@ -556,7 +563,7 @@ describe('agent caps (429 with remaining counts)', () => {
     assert.equal(over.status, 429);
     assert.equal(over.body.cap, 'lifetime');
     assert.equal(over.body.accepted, 0);
-    assert.deepEqual(over.body.remaining, { lifetime: 1, daily: 3000, waiting: 5000 });
+    assert.deepEqual(over.body.remaining, { ...FULL, lifetime: 1 });
     assert.equal(waitingCount(g.grantId), 0);
     assert.equal(grantRow(g.grantId).items_used, 9999, 'failed reservation must not consume the cap');
 
@@ -593,23 +600,23 @@ describe('agent caps (429 with remaining counts)', () => {
     assert.equal(grantRow(g.grantId).day_count, 2);
   });
 
-  it('waiting cap: 5,000 unacked items per grant; acking frees space', async () => {
+  it('per-grant waiting cap: 5,000 unacked items per grant; acking frees space', async () => {
+    // With the 2,000 account cap a grant can't reach 5,000 through the API.
+    // To exercise the per-grant condition on its own, seed this grant's rows
+    // under an unrelated dlk so they count for the grant but not the account.
     const g = await newGrant();
-    seedWaiting(g.grantId, DLK_A, 4999);
+    seedWaiting(g.grantId, 'f'.repeat(64), 4999);
 
     const over = await submitRaw(g.grantId, g.secret, await sealMany(g.agentKey, ['w1', 'w2']));
     assert.equal(over.status, 429);
     assert.equal(over.body.cap, 'waiting');
-    assert.equal(over.body.remaining.waiting, 1);
+    assert.deepEqual(over.body.remaining, { ...FULL, waiting: 1 });
     assert.equal(over.headers.get('Retry-After'), null);
 
     assert.equal((await submitRaw(g.grantId, g.secret, await sealMany(g.agentKey, ['w1']))).status, 200);
     assert.equal((await submitRaw(g.grantId, g.secret, await sealMany(g.agentKey, ['w2']))).body.cap, 'waiting');
 
-    const ack = await call('POST', '/api/v1/agent-inbox/ack', {
-      jwt: g.jwt, body: { items: [{ grant_id: g.grantId, item_id: 'seed-1' }] },
-    });
-    assert.equal(ack.body.deleted, 1);
+    env.DB.sql(`DELETE FROM agent_inbox WHERE grant_id = ? AND item_id = 'seed-1'`, g.grantId);
     assert.equal((await submitRaw(g.grantId, g.secret, await sealMany(g.agentKey, ['w2']))).status, 200);
     assert.equal(waitingCount(g.grantId), 5000);
   });
@@ -628,9 +635,85 @@ describe('agent caps (429 with remaining counts)', () => {
   it('a grant over its waiting cap does not affect other grants', async () => {
     const g1 = await newGrant();
     const g2 = await newGrant();
-    seedWaiting(g1.grantId, DLK_A, 5000);
+    seedWaiting(g1.grantId, 'f'.repeat(64), 5000);
     assert.equal((await submitRaw(g1.grantId, g1.secret, await sealMany(g1.agentKey, ['z']))).status, 429);
     assert.equal((await submitRaw(g2.grantId, g2.secret, await sealMany(g2.agentKey, ['z']))).status, 200);
+  });
+
+  it('account waiting cap: 2,000 across all of an account\'s grants and apps; 429 with remaining; acking frees space', async () => {
+    const books = await newGrant();
+    const notes = await newGrant({ app: 'notes' });
+    const other = await newGrant({ dlk: DLK_B });
+    seedWaiting(books.grantId, DLK_A, 1500);
+    seedWaiting(notes.grantId, DLK_A, 499, 'notes');
+
+    const over = await submitRaw(notes.grantId, notes.secret, await sealMany(notes.agentKey, ['n1', 'n2']));
+    assert.equal(over.status, 429);
+    assert.equal(over.body.cap, 'account_waiting');
+    assert.equal(over.body.accepted, 0);
+    assert.deepEqual(over.body.remaining, { ...FULL, waiting: 5000 - 499, account_waiting: 1 });
+    assert.equal(over.headers.get('Retry-After'), null);
+    assert.equal(grantRow(notes.grantId).items_used, 0, 'failed reservation must not consume the cap');
+    assert.equal(accountWaiting(DLK_A), 1999);
+
+    // The last slot goes to whichever grant asks first; then every grant on
+    // the account is full, while other accounts are unaffected.
+    const last = await submitRaw(books.grantId, books.secret, await sealMany(books.agentKey, ['b1']));
+    assert.equal(last.status, 200);
+    assert.equal(last.body.remaining.account_waiting, 0);
+    for (const g of [books, notes]) {
+      const r = await submitRaw(g.grantId, g.secret, await sealMany(g.agentKey, ['more']));
+      assert.equal(r.status, 429);
+      assert.equal(r.body.cap, 'account_waiting');
+    }
+    assert.equal((await submitRaw(other.grantId, other.secret, await sealMany(other.agentKey, ['o1']))).status, 200);
+    assert.equal(accountWaiting(DLK_A), 2000);
+
+    // Resubmitting an item that is already waiting needs no capacity.
+    const dup = await submitRaw(books.grantId, books.secret, await sealMany(books.agentKey, ['b1']));
+    assert.equal(dup.status, 200);
+    assert.deepEqual([dup.body.accepted, dup.body.duplicate], [0, 1]);
+
+    // Acking in one app frees space for a grant in another.
+    const ack = await call('POST', '/api/v1/agent-inbox/ack', {
+      jwt: books.jwt, body: { items: [{ grant_id: books.grantId, item_id: 'seed-1' }] },
+    });
+    assert.equal(ack.body.deleted, 1);
+    const freed = await submitRaw(notes.grantId, notes.secret, await sealMany(notes.agentKey, ['n1']));
+    assert.equal(freed.status, 200);
+    assert.equal(freed.body.remaining.account_waiting, 0);
+    assert.equal(accountWaiting(DLK_A), 2000);
+  });
+
+  it('account waiting cap is checked against the whole request, not per item', async () => {
+    const g = await newGrant();
+    seedWaiting(g.grantId, DLK_A, 1990);
+    const eleven = await sealMany(g.agentKey, Array.from({ length: 11 }, (_, i) => `x${i}`));
+    const over = await submitRaw(g.grantId, g.secret, eleven);
+    assert.equal(over.status, 429);
+    assert.equal(over.body.cap, 'account_waiting');
+    assert.equal(over.body.remaining.account_waiting, 10);
+    assert.equal(accountWaiting(DLK_A), 1990, 'all-or-nothing: nothing from the request is stored');
+    assert.equal((await submitRaw(g.grantId, g.secret, eleven.slice(0, 10))).status, 200);
+    assert.equal(accountWaiting(DLK_A), 2000);
+  });
+
+  it('concurrent submits across grants and apps never push an account past 2,000 waiting', async () => {
+    const grants = [await newGrant(), await newGrant(), await newGrant({ app: 'notes' })];
+    seedWaiting(grants[0].grantId, DLK_A, 1990);
+    const jobs = [];
+    for (const [gi, g] of grants.entries()) {
+      for (const item of await sealMany(g.agentKey, Array.from({ length: 10 }, (_, i) => `c${gi}-${i}`))) {
+        jobs.push(submitRaw(g.grantId, g.secret, [item]));
+      }
+    }
+    const results = await Promise.all(jobs);
+    assert.equal(results.filter((r) => r.status === 200).length, 10);
+    assert.equal(results.filter((r) => r.status === 429).length, 20);
+    assert.ok(results.filter((r) => r.status === 429).every((r) => r.body.cap === 'account_waiting'));
+    assert.equal(accountWaiting(DLK_A), 2000);
+    const used = grants.reduce((sum, g) => sum + grantRow(g.grantId).items_used, 0);
+    assert.equal(used, 10, 'rejected submits consumed no lifetime/daily cap');
   });
 });
 
@@ -656,13 +739,13 @@ describe('agent submit: duplicates and size/count limits', () => {
     r = await submitRaw(g.grantId, g.secret, [a, b, c, d]);
     assert.equal(r.status, 200);
     assert.deepEqual([r.body.accepted, r.body.duplicate], [0, 4]);
-    assert.deepEqual(r.body.remaining, { lifetime: 9996, daily: 2996, waiting: 4996 });
+    assert.deepEqual(r.body.remaining, { lifetime: 9996, daily: 2996, waiting: 4996, account_waiting: 1996 });
 
     const row = grantRow(g.grantId);
     assert.equal(row.items_used, 4);
     assert.equal(row.day_count, 4);
     const stored = env.DB.sql('SELECT ct FROM agent_inbox WHERE item_id = ?', 'd')[0];
-    assert.equal(stored.ct, d.ct, 'first copy of a duplicated item_id is kept');
+    assert.equal(bytesToBase64Url(stored.ct), d.ct, 'first copy of a duplicated item_id is kept');
   });
 
   it('a fully-duplicate retry after revoke is still forbidden', async () => {
@@ -685,25 +768,43 @@ describe('agent submit: duplicates and size/count limits', () => {
     assert.equal(ok.body.accepted, 100);
     await assert.rejects(
       submitAgentItems({ apiBase: BASE, agentKey: g.agentKey, items: sealed, fetch: agentFetch() }),
-      /1-100/,
+      /0-100/,
     );
   });
 
-  it('16 KiB plaintext accepted; 16 KiB + 1 rejected with 413', async () => {
+  it('8 KiB of ciphertext accepted and stored as 8192 bytes; 8193 rejected with 413', async () => {
     const g = await newGrant();
-    const max = await sealAgentItem(g.agentKey, 'max', new Uint8Array(16384).fill(7));
+    const max = await sealAgentItem(g.agentKey, 'max', new Uint8Array(8176).fill(7));
     assert.equal((await submitRaw(g.grantId, g.secret, [max])).status, 200);
+    const [row] = env.DB.sql(
+      `SELECT typeof(ct) AS t, length(ct) AS ct_len, length(enc) AS enc_len FROM agent_inbox WHERE item_id = 'max'`,
+    );
+    assert.deepEqual({ ...row }, { t: 'blob', ct_len: 8192, enc_len: 32 });
+
     // The seal helper refuses oversize plaintext, so hand-craft an oversize ct.
-    const over = { item_id: 'over', enc: max.enc, ct: randomB64u(16385 + 16) };
-    assert.equal((await submitRaw(g.grantId, g.secret, [over])).status, 413);
+    const over = { item_id: 'over', enc: max.enc, ct: randomB64u(8193) };
+    const res = await submitRaw(g.grantId, g.secret, [over]);
+    assert.equal(res.status, 413);
+    assert.match(res.body.error, /8192/);
+    // One oversize item rejects the whole request.
+    assert.equal((await submitRaw(g.grantId, g.secret, [{ ...max, item_id: 'ok2' }, over])).status, 413);
     assert.equal(waitingCount(g.grantId), 1);
+
+    // The stored bytes come back intact and open.
+    const page = await call('GET', `/api/v1/agent-inbox?grant_id=${g.grantId}`, { jwt: g.jwt });
+    assert.equal(page.body.items[0].ct, max.ct);
+    const pt = await openAgentItem({
+      inboxPrivateKey: g.kp.privateKey, app: APP, grantId: g.grantId, itemId: 'max',
+      enc: page.body.items[0].enc, ct: page.body.items[0].ct,
+    });
+    assert.equal(pt.length, 8176);
   });
 
   it('rejects malformed items and bodies with 400', async () => {
     const g = await newGrant();
     const [good] = await sealMany(g.agentKey, ['good']);
     const bad = {
-      'empty items': [],
+      'missing items': undefined,
       'not an array': 'x',
       'bad item_id': [{ ...good, item_id: 'has space' }],
       'long item_id': [{ ...good, item_id: 'x'.repeat(129) }],
@@ -818,6 +919,140 @@ describe('revoke, ack and ownership', () => {
 });
 
 // ============ logging ============
+
+describe('status check: empty submit', () => {
+  it('returns current remaining counts and writes nothing', async () => {
+    const g = await newGrant();
+    const notes = await newGrant({ app: 'notes' });
+    const today = utcDay(Date.now());
+    setGrant(g.grantId, { items_used: 40, day: today, day_count: 7, last_used_at: 123 });
+    seedWaiting(g.grantId, DLK_A, 5);
+    seedWaiting(notes.grantId, DLK_A, 3, 'notes');
+    const rowBefore = grantRow(g.grantId);
+    const hitsBefore = env.DB.sql('SELECT COUNT(*) AS n FROM write_rate_limits')[0].n;
+
+    const res = await submitRaw(g.grantId, g.secret, []);
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.body, {
+      accepted: 0, duplicate: 0,
+      remaining: { lifetime: 9960, daily: 2993, waiting: 4995, account_waiting: 1992 },
+    });
+
+    assert.deepEqual(grantRow(g.grantId), rowBefore, 'no cap, day or last_used_at change');
+    assert.equal(accountWaiting(DLK_A), 8);
+    assert.equal(env.DB.sql('SELECT COUNT(*) AS n FROM write_rate_limits')[0].n, hitsBefore);
+
+    // The SDK helper is the same call.
+    assert.deepEqual(
+      await getAgentKeyStatus({ apiBase: BASE, agentKey: g.agentKey, fetch: agentFetch() }),
+      res.body.remaining,
+    );
+    const viaSubmit = await submitAgentItems({ apiBase: BASE, agentKey: g.agentKey, items: [], fetch: agentFetch() });
+    assert.deepEqual(viaSubmit, res.body);
+    assert.deepEqual(grantRow(g.grantId), rowBefore);
+  });
+
+  it('succeeds with zeros when every cap is exhausted, and counts against none of them', async () => {
+    const g = await newGrant();
+    setGrant(g.grantId, { items_used: 10000, day: utcDay(Date.now()), day_count: 3000 });
+    seedWaiting(g.grantId, DLK_A, 2000);
+    for (let i = 0; i < 5; i++) {
+      const res = await submitRaw(g.grantId, g.secret, []);
+      assert.equal(res.status, 200);
+      assert.deepEqual(res.body.remaining, { lifetime: 0, daily: 0, waiting: 3000, account_waiting: 0 });
+    }
+    assert.equal(grantRow(g.grantId).items_used, 10000);
+    assert.equal((await submitRaw(g.grantId, g.secret, await sealMany(g.agentKey, ['x']))).status, 429);
+  });
+
+  it('a wrong, unknown, revoked or expired key still gets the uniform 403 and feeds the limiter', async () => {
+    const g = await newGrant();
+    const revoked = await newGrant();
+    const expired = await newGrant();
+    await call('DELETE', `/api/v1/agent-grants/${revoked.grantId}`, { jwt: revoked.jwt });
+    setGrant(expired.grantId, { expires_at: Math.floor(Date.now() / 1000) - 1 });
+    const ip = '203.0.113.40';
+
+    const cases = [
+      [g.grantId, randomB64u(32)],
+      [randomB64u(16), g.secret],
+      [revoked.grantId, revoked.secret],
+      [expired.grantId, expired.secret],
+    ];
+    for (let i = 0; i < 60; i++) {
+      const [grantId, secret] = cases[i % cases.length];
+      const res = await submitRaw(grantId, secret, [], { ip });
+      assert.equal(res.status, 403, `attempt ${i}`);
+      assert.equal(res.text, '{"error":"forbidden"}');
+    }
+    // 60 failed status checks exhaust the IP's limiter like any other 403.
+    const limited = await submitRaw(g.grantId, g.secret, [], { ip });
+    assert.equal(limited.status, 429);
+
+    for (const key of [revoked.agentKey, expired.agentKey]) {
+      await assert.rejects(
+        getAgentKeyStatus({ apiBase: BASE, agentKey: key, fetch: agentFetch('203.0.113.41') }),
+        (err) => err instanceof AgentSubmitError && err.status === 403,
+      );
+    }
+  });
+
+  it('a revoked key fails the status check inside the grant-cache window', async () => {
+    const g = await newGrant();
+    assert.equal((await submitRaw(g.grantId, g.secret, [])).status, 200);
+    env.DB.sql('UPDATE agent_grants SET revoked_at = ? WHERE grant_id = ?', Math.floor(Date.now() / 1000), g.grantId);
+    assert.equal((await submitRaw(g.grantId, g.secret, [])).status, 403);
+  });
+
+  it('a malformed bearer on an empty submit is 401', async () => {
+    const g = await newGrant();
+    for (const bearer of [undefined, 'Bearer short', `Bearer ${g.secret}=`]) {
+      const res = await call('POST', `/api/v1/agent-inbox/${g.grantId}/items`, {
+        ...(bearer === undefined ? {} : { bearer }), body: { items: [] },
+      });
+      assert.equal(res.status, 401);
+    }
+  });
+});
+
+describe('agent submit retries', () => {
+  it('a retry of the same 25 sealed items after a lost response is all-duplicate and consumes nothing', async () => {
+    const g = await newGrant();
+    const group = await sealMany(g.agentKey, Array.from({ length: 25 }, (_, i) => `book-${i}`));
+    const first = await submitRaw(g.grantId, g.secret, group);
+    assert.deepEqual([first.body.accepted, first.body.duplicate], [25, 0]);
+    const rowAfterFirst = grantRow(g.grantId);
+
+    const retry = await submitRaw(g.grantId, g.secret, group);
+    assert.equal(retry.status, 200);
+    assert.deepEqual([retry.body.accepted, retry.body.duplicate], [0, 25]);
+    assert.deepEqual(retry.body.remaining, first.body.remaining);
+    assert.equal(grantRow(g.grantId).items_used, rowAfterFirst.items_used);
+    assert.equal(grantRow(g.grantId).day_count, rowAfterFirst.day_count);
+    assert.equal(waitingCount(g.grantId), 25);
+  });
+
+  it('a retry that overlaps an earlier request stores and charges only the new items', async () => {
+    const g = await newGrant();
+    const group = await sealMany(g.agentKey, Array.from({ length: 25 }, (_, i) => `book-${i}`));
+    await submitRaw(g.grantId, g.secret, group.slice(0, 10));
+    const retry = await submitRaw(g.grantId, g.secret, group);
+    assert.deepEqual([retry.body.accepted, retry.body.duplicate], [15, 10]);
+    assert.equal(grantRow(g.grantId).items_used, 25);
+    assert.equal(waitingCount(g.grantId), 25);
+  });
+
+  it('a retry still succeeds once the account is at its waiting cap', async () => {
+    const g = await newGrant();
+    seedWaiting(g.grantId, DLK_A, 1975);
+    const group = await sealMany(g.agentKey, Array.from({ length: 25 }, (_, i) => `book-${i}`));
+    assert.equal((await submitRaw(g.grantId, g.secret, group)).status, 200);
+    assert.equal(accountWaiting(DLK_A), 2000);
+    const retry = await submitRaw(g.grantId, g.secret, group);
+    assert.equal(retry.status, 200);
+    assert.deepEqual([retry.body.accepted, retry.body.duplicate], [0, 25]);
+  });
+});
 
 describe('agent secrets never reach logs', () => {
   it('no console output contains the bearer secret or agent key across success and failure paths', async () => {

@@ -26,7 +26,8 @@ import {
   MAX_ITEMS_PER_DAY,
   MAX_WAITING_ITEMS_PER_GRANT,
   MAX_ITEMS_PER_BATCH,
-  MAX_ITEM_PLAINTEXT_BYTES,
+  MAX_ITEM_CT_BYTES,
+  MAX_WAITING_ITEMS_PER_ACCOUNT,
   MAX_ACK_ITEMS,
   MAX_APP_BYTES,
   DEFAULT_FETCH_LIMIT,
@@ -101,8 +102,9 @@ export async function handleCreateAgentGrant(request, env, ctx, cors) {
       lifetime_items: MAX_ITEMS_LIFETIME,
       daily_items: MAX_ITEMS_PER_DAY,
       waiting_items: MAX_WAITING_ITEMS_PER_GRANT,
+      account_waiting_items: MAX_WAITING_ITEMS_PER_ACCOUNT,
       items_per_request: MAX_ITEMS_PER_BATCH,
-      item_plaintext_bytes: MAX_ITEM_PLAINTEXT_BYTES,
+      item_ciphertext_bytes: MAX_ITEM_CT_BYTES,
     },
   }, 201, cors);
 }

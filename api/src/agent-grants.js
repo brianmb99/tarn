@@ -11,9 +11,13 @@ import { timingSafeEqual } from './timing-safe.js';
 export const MAX_ITEMS_LIFETIME = 10_000;
 export const MAX_ITEMS_PER_DAY = 3_000;
 export const MAX_WAITING_ITEMS_PER_GRANT = 5_000;
+// Across all of an account's grants (every app). With 8 KiB items this bounds
+// an account's waiting inbox at about 16 MB of D1.
+export const MAX_WAITING_ITEMS_PER_ACCOUNT = 2_000;
 export const MAX_ACTIVE_GRANTS_PER_ACCOUNT = 10;
 export const MAX_ITEMS_PER_BATCH = 100;
-export const MAX_ITEM_PLAINTEXT_BYTES = 16 * 1024;
+// Limit on the stored ciphertext (`ct` bytes, AEAD tag included).
+export const MAX_ITEM_CT_BYTES = 8 * 1024;
 export const MAX_ACK_ITEMS = 500;
 export const DEFAULT_FETCH_LIMIT = 100;
 export const MAX_FETCH_LIMIT = 200;
@@ -23,7 +27,7 @@ export const GRANT_ID_BYTES = 16;
 export const SECRET_BYTES = 32;
 export const HPKE_ENC_BYTES = 32;
 export const AEAD_TAG_BYTES = 16;
-export const MAX_ITEM_CT_BYTES = MAX_ITEM_PLAINTEXT_BYTES + AEAD_TAG_BYTES;
+export const MAX_ITEM_PLAINTEXT_BYTES = MAX_ITEM_CT_BYTES - AEAD_TAG_BYTES;
 export const MAX_APP_BYTES = 255;
 
 // base64url lengths (no padding) for the fixed-size fields.
@@ -228,11 +232,13 @@ export async function recordBadAuth(env, request, nowMs) {
 
 /**
  * Validate a submit body's `items`. Returns { items } with canonical
- * in-batch dedup applied (first occurrence wins), or { error, status }.
+ * in-batch dedup applied (first occurrence wins) and `enc`/`ct` decoded to
+ * bytes, or { error, status }. An empty array is valid: it is the status
+ * check (§11.3).
  */
 export function validateSubmitItems(items) {
-  if (!Array.isArray(items) || items.length === 0) {
-    return { error: 'items must be a non-empty array', status: 400 };
+  if (!Array.isArray(items)) {
+    return { error: 'items must be an array', status: 400 };
   }
   if (items.length > MAX_ITEMS_PER_BATCH) {
     return { error: `items: max ${MAX_ITEMS_PER_BATCH} per request`, status: 400 };
@@ -255,13 +261,13 @@ export function validateSubmitItems(items) {
     }
     if (ct.length > MAX_ITEM_CT_BYTES) {
       return {
-        error: `items[${i}] exceeds ${MAX_ITEM_PLAINTEXT_BYTES}-byte plaintext limit`,
+        error: `items[${i}].ct exceeds ${MAX_ITEM_CT_BYTES} bytes`,
         status: 413,
       };
     }
     if (seen.has(it.item_id)) continue;
     seen.add(it.item_id);
-    unique.push({ item_id: it.item_id, enc: it.enc, ct: it.ct });
+    unique.push({ item_id: it.item_id, enc, ct });
   }
   return { items: unique };
 }
@@ -270,18 +276,24 @@ export function validateSubmitItems(items) {
 
 async function readGrantUsage(env, grantId) {
   return await env.DB.prepare(
-    `SELECT revoked_at, expires_at, items_used, day, day_count,
-            (SELECT COUNT(*) FROM agent_inbox WHERE grant_id = ?1) AS waiting
-       FROM agent_grants WHERE grant_id = ?1`
+    `SELECT g.revoked_at, g.expires_at, g.items_used, g.day, g.day_count,
+            (SELECT COUNT(*) FROM agent_inbox WHERE grant_id = g.grant_id) AS waiting,
+            (SELECT COUNT(*) FROM agent_inbox WHERE dlk = g.dlk) AS account_waiting
+       FROM agent_grants g WHERE g.grant_id = ?1`
   ).bind(grantId).first();
 }
 
+/**
+ * Remaining capacity: `lifetime`, `daily` and `waiting` are this grant's;
+ * `account_waiting` is shared by all of the account's grants.
+ */
 export function remainingFromUsage(usage, today) {
   const dayCount = usage.day === today ? usage.day_count : 0;
   return {
     lifetime: Math.max(0, MAX_ITEMS_LIFETIME - usage.items_used),
     daily: Math.max(0, MAX_ITEMS_PER_DAY - dayCount),
     waiting: Math.max(0, MAX_WAITING_ITEMS_PER_GRANT - usage.waiting),
+    account_waiting: Math.max(0, MAX_WAITING_ITEMS_PER_ACCOUNT - usage.account_waiting),
   };
 }
 
@@ -290,13 +302,17 @@ export function remainingFromUsage(usage, today) {
  * atomically.
  *
  * One D1 batch (a single transaction): a conditional UPDATE reserves
- * `n = new items` against the lifetime, daily and waiting caps and re-checks
- * revocation/expiry, stamping a fresh reserve_token; each INSERT is gated on
+ * `n = new items` against the lifetime, daily, per-grant waiting and
+ * per-account waiting caps and re-checks revocation/expiry, stamping a fresh
+ * reserve_token; each INSERT is gated on
  * that token, so if the reservation matched no row nothing is inserted.
  * Items already present (idempotent retries) are excluded before reserving;
  * if a concurrent request lands the same item_id first, the INSERT is
  * ignored and the over-reservation is released afterwards, so the race can
  * only under-use a cap, never exceed it.
+ *
+ * An empty `items` (the status check) writes nothing and consumes no caps,
+ * but still fails for an inactive grant.
  *
  * @returns {{ status: 'ok', accepted, duplicate, remaining }
  *         | { status: 'inactive' }
@@ -306,11 +322,14 @@ export async function submitItems(env, grantId, items, nowMs) {
   const nowSeconds = Math.floor(nowMs / 1000);
   const today = utcDay(nowMs);
 
-  const existing = await env.DB.prepare(
-    'SELECT item_id FROM agent_inbox WHERE grant_id = ?1 AND item_id IN (SELECT value FROM json_each(?2))'
-  ).bind(grantId, JSON.stringify(items.map(i => i.item_id))).all();
-  const existingIds = new Set((existing.results || []).map(r => r.item_id));
-  const fresh = items.filter(i => !existingIds.has(i.item_id));
+  let fresh = items;
+  if (items.length > 0) {
+    const existing = await env.DB.prepare(
+      'SELECT item_id FROM agent_inbox WHERE grant_id = ?1 AND item_id IN (SELECT value FROM json_each(?2))'
+    ).bind(grantId, JSON.stringify(items.map(i => i.item_id))).all();
+    const existingIds = new Set((existing.results || []).map(r => r.item_id));
+    fresh = items.filter(i => !existingIds.has(i.item_id));
+  }
   const n = fresh.length;
 
   if (n > 0) {
@@ -327,9 +346,11 @@ export async function submitItems(env, grantId, items, nowMs) {
          AND (expires_at IS NULL OR expires_at > ?4)
          AND items_used + ?2 <= ?6
          AND (CASE WHEN day = ?3 THEN day_count ELSE 0 END) + ?2 <= ?7
-         AND (SELECT COUNT(*) FROM agent_inbox WHERE grant_id = ?1) + ?2 <= ?8`
+         AND (SELECT COUNT(*) FROM agent_inbox WHERE grant_id = ?1) + ?2 <= ?8
+         AND (SELECT COUNT(*) FROM agent_inbox i WHERE i.dlk = agent_grants.dlk) + ?2 <= ?9`
     ).bind(grantId, n, today, nowSeconds, token,
-      MAX_ITEMS_LIFETIME, MAX_ITEMS_PER_DAY, MAX_WAITING_ITEMS_PER_GRANT);
+      MAX_ITEMS_LIFETIME, MAX_ITEMS_PER_DAY, MAX_WAITING_ITEMS_PER_GRANT,
+      MAX_WAITING_ITEMS_PER_ACCOUNT);
 
     const inserts = fresh.map(it => env.DB.prepare(
       `INSERT OR IGNORE INTO agent_inbox (grant_id, dlk, app, item_id, enc, ct, received_at)
@@ -344,9 +365,8 @@ export async function submitItems(env, grantId, items, nowMs) {
       const usage = await readGrantUsage(env, grantId);
       if (!usage || !isGrantRowActive(usage, nowSeconds)) return { status: 'inactive' };
       const remaining = remainingFromUsage(usage, today);
-      let cap = 'waiting';
-      if (n > remaining.lifetime) cap = 'lifetime';
-      else if (n > remaining.daily) cap = 'daily';
+      const cap = ['lifetime', 'daily', 'waiting', 'account_waiting']
+        .find(c => n > remaining[c]) ?? 'account_waiting';
       return { status: 'cap', cap, remaining };
     }
 
@@ -459,6 +479,10 @@ export async function listGrants(env, { dlk, app, nowMs }) {
   }));
 }
 
+function blobToBase64Url(v) {
+  return base64UrlEncode(v instanceof Uint8Array ? v : new Uint8Array(v));
+}
+
 export async function fetchInbox(env, { dlk, app, grantId, after, limit }) {
   const params = [dlk, app, after, limit];
   let sql = `SELECT seq, grant_id, item_id, enc, ct, received_at FROM agent_inbox
@@ -469,7 +493,9 @@ export async function fetchInbox(env, { dlk, app, grantId, after, limit }) {
   }
   sql += ' ORDER BY seq ASC LIMIT ?4';
   const res = await env.DB.prepare(sql).bind(...params).all();
-  const items = res.results || [];
+  const items = (res.results || []).map(r => ({
+    ...r, enc: blobToBase64Url(r.enc), ct: blobToBase64Url(r.ct),
+  }));
   return {
     items,
     next_cursor: items.length === limit ? items[items.length - 1].seq : null,

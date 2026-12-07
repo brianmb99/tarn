@@ -21,6 +21,7 @@ import { Collection } from '../../client/src/collections/collection.js';
 import { defineSchema } from '../../client/src/schema/index.js';
 import {
   AgentSubmitError,
+  getAgentKeyStatus,
   parseAgentKey,
   sealAgentItem,
   submitAgentItems,
@@ -218,7 +219,7 @@ describe('TarnClient agent grants — end to end against the real worker', () =>
     }
   });
 
-  it('revoke removes the server grant, its waiting items, and the local key', async () => {
+  it('revoke removes the server grant, its waiting items, and the local key; the status check then fails with 403', async () => {
     const client = await registeredClient();
     const grant = await client.createAgentGrant({ label: 'temp' });
     await submitAgentItems({
@@ -226,8 +227,18 @@ describe('TarnClient agent grants — end to end against the real worker', () =>
       items: [await sealAgentItem(grant.agent_key, 'r1', 'x'), await sealAgentItem(grant.agent_key, 'r2', 'y')],
     });
 
+    assert.deepEqual(
+      await getAgentKeyStatus({ apiBase: API, agentKey: grant.agent_key, fetch: agentFetch }),
+      { lifetime: 9998, daily: 2998, waiting: 4998, account_waiting: 1998 },
+    );
+
     assert.deepEqual(await client.revokeAgentGrant(grant.grant_id), { revoked: true, deleted_items: 2 });
     assert.deepEqual((await client.fetchPendingAgentItems()).items, []);
+
+    const statusErr = await getAgentKeyStatus({ apiBase: API, agentKey: grant.agent_key, fetch: agentFetch })
+      .catch((e) => e);
+    assert.ok(statusErr instanceof AgentSubmitError);
+    assert.equal(statusErr.status, 403);
 
     const err = await submitAgentItems({
       apiBase: API, agentKey: grant.agent_key, fetch: agentFetch,
